@@ -20,6 +20,7 @@ class Host : public evmc::Host
     const BlockInfo& m_block;
     const BlockHashes& m_block_hashes;
     const Transaction& m_tx;
+    mutable bool m_coinbase_balance_read = false;
     std::vector<Log> m_logs;
     /// get_tx_context()'s answer, computed on the first call: the block and the transaction do not
     /// change while the Host runs them, and each frame of the transaction that reads the context
@@ -35,6 +36,12 @@ public:
     {}
 
     [[nodiscard]] std::vector<Log>&& take_logs() noexcept { return std::move(m_logs); }
+
+    /// Whether the executed code observed the block beneficiary's balance (BALANCE or
+    /// SELFBALANCE). The priority fee credited to the beneficiary after execution is not
+    /// an observation; a client that applies the fee as a commutative delta needs to know
+    /// when the balance was read for real.
+    [[nodiscard]] bool coinbase_balance_read() const noexcept { return m_coinbase_balance_read; }
 
     evmc::Result call(const evmc_message& msg) noexcept override;
 

@@ -109,6 +109,8 @@ evmc_storage_status Host::set_storage(
 
 uint256be Host::get_balance(const address& addr) const noexcept
 {
+    if (addr == m_block.coinbase)
+        m_coinbase_balance_read = true;
     return intx::be::store<uint256be>(m_state.get(addr).balance);
 }
 

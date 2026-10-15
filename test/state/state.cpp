@@ -929,7 +929,7 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
         .logs = host.take_logs(),
         .state_diff = state.build_diff(rev),
     };
-
+    receipt.coinbase_balance_read = host.coinbase_balance_read();
     return receipt;
 }
 }  // namespace evmone::state

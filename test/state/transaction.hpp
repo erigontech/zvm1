@@ -152,6 +152,9 @@ struct TransactionReceipt
     // BloomFilter logs_bloom_filter;
     StateDiff state_diff;
 
+    /// The executed code read the block beneficiary's balance (see Host::coinbase_balance_read).
+    bool coinbase_balance_read = false;
+
     /// Root hash of the state after this transaction. Used only in old pre-Byzantium transactions.
     // std::optional<bytes32> post_state;
 };
