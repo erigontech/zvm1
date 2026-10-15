@@ -155,6 +155,9 @@ struct TransactionReceipt
     /// The executed code read the block beneficiary's balance (see Host::coinbase_balance_read).
     bool coinbase_balance_read = false;
 
+    /// Addresses whose balance the transaction observed (see Host::take_balance_reads).
+    std::vector<address> balance_reads;
+
     /// Root hash of the state after this transaction. Used only in old pre-Byzantium transactions.
     // std::optional<bytes32> post_state;
 };

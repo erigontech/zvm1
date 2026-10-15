@@ -9,7 +9,11 @@
 #include "tracing.hpp"
 #include <evmc/evmc.h>
 
+#include <array>
+#include <atomic>
 #include <list>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -82,6 +86,39 @@ public:
 };
 #endif
 
+/// A code-analysis cache shared by many VMs on many threads: analysis depends
+/// only on the code bytes, so it is valid across blocks, transactions and
+/// threads. Sharded by code hash, each shard under its own mutex, with FIFO
+/// eviction at a fixed number of entries per shard.
+class SharedCodeCache
+{
+public:
+    static constexpr size_t SHARDS = 64;
+
+    explicit SharedCodeCache(size_t per_shard = 256) noexcept : m_per_shard{per_shard} {}
+
+    std::shared_ptr<const baseline::CodeAnalysis> get(const evmc::bytes32& code_hash);
+    void put(const evmc::bytes32& code_hash, std::shared_ptr<const baseline::CodeAnalysis> code);
+
+    uint64_t hits() const noexcept { return m_hits.load(std::memory_order_relaxed); }
+    uint64_t misses() const noexcept { return m_misses.load(std::memory_order_relaxed); }
+
+private:
+    struct Shard
+    {
+        std::mutex mu;
+        std::unordered_map<evmc::bytes32, std::shared_ptr<const baseline::CodeAnalysis>> map;
+        std::vector<evmc::bytes32> fifo;  ///< insertion order, for eviction
+        size_t next = 0;                  ///< the fifo slot to evict next
+    };
+    Shard& shard(const evmc::bytes32& h) noexcept { return m_shards[h.bytes[31] % SHARDS]; }
+
+    size_t m_per_shard;
+    std::array<Shard, SHARDS> m_shards;
+    std::atomic<uint64_t> m_hits{0};
+    std::atomic<uint64_t> m_misses{0};
+};
+
 /// The evmone EVMC instance.
 class VM : public evmc_vm
 {
@@ -91,6 +128,7 @@ public:
 private:
     std::vector<ExecutionState> m_execution_states;
     CodeCache m_code_cache;
+    SharedCodeCache* m_shared_code_cache = nullptr;
     std::unique_ptr<Tracer> m_first_tracer;
 
 public:
@@ -108,6 +146,19 @@ public:
     evmc::Result execute_cached_code(evmc::Host& host, evmc_revision rev, const evmc_message& msg,
         const evmc::bytes32& code_hash, GetCode&& get_code) noexcept
     {
+        if (m_shared_code_cache != nullptr)
+        {
+            // The code is fetched on a hit too: the host may record code reads.
+            const auto code = get_code(msg.code_address);
+            auto sp = m_shared_code_cache->get(code_hash);
+            if (sp == nullptr)
+            {
+                sp = std::make_shared<const baseline::CodeAnalysis>(baseline::analyze(code));
+                m_shared_code_cache->put(code_hash, sp);
+            }
+            return baseline::execute(
+                *this, evmc::Host::get_interface(), host.to_context(), rev, msg, *sp);
+        }
         const auto p = m_code_cache.get_or_analyze(
             code_hash, [&] { return baseline::analyze(get_code(msg.code_address)); });
         return baseline::execute(
@@ -126,6 +177,12 @@ public:
     }
 
     void remove_tracers() noexcept { m_first_tracer.reset(); }
+
+    /// Use `cache` (shared, thread-safe) instead of this VM's own LRU. On a hit
+    /// the code is still fetched through `get_code`, so a host that records
+    /// which code a block read (a witness) sees exactly the reads it would see
+    /// without the cache; only the analysis is skipped.
+    void set_shared_code_cache(SharedCodeCache* cache) noexcept { m_shared_code_cache = cache; }
 
     [[nodiscard]] Tracer* get_tracer() const noexcept { return m_first_tracer.get(); }
 };

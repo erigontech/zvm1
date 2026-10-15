@@ -111,6 +111,7 @@ uint256be Host::get_balance(const address& addr) const noexcept
 {
     if (addr == m_block.coinbase)
         m_coinbase_balance_read = true;
+    m_balance_reads.push_back(addr);
     return intx::be::store<uint256be>(m_state.get(addr).balance);
 }
 
@@ -170,6 +171,7 @@ size_t Host::copy_code(const address& addr, size_t code_offset, uint8_t* buffer_
 
 bool Host::selfdestruct(const address& addr, const address& beneficiary) noexcept
 {
+    m_balance_reads.push_back(addr);  // its whole balance moves: an exact observation
     auto& acc = m_state.get(addr);
     assert(!acc.nonexistent);
     const auto balance = acc.balance;

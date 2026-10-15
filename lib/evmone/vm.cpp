@@ -157,6 +157,38 @@ bool VM::has_cached_execution() const noexcept
     return execute == static_cast<decltype(execute)>(baseline::execute);
 }
 
+std::shared_ptr<const baseline::CodeAnalysis> SharedCodeCache::get(const evmc::bytes32& code_hash)
+{
+    auto& s = shard(code_hash);
+    std::lock_guard lk{s.mu};
+    const auto it = s.map.find(code_hash);
+    if (it == s.map.end())
+    {
+        m_misses.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    m_hits.fetch_add(1, std::memory_order_relaxed);
+    return it->second;
+}
+
+void SharedCodeCache::put(
+    const evmc::bytes32& code_hash, std::shared_ptr<const baseline::CodeAnalysis> code)
+{
+    auto& s = shard(code_hash);
+    std::lock_guard lk{s.mu};
+    if (s.map.contains(code_hash))
+        return;  // another thread analyzed it first; keep the first copy
+    if (s.fifo.size() < m_per_shard)
+        s.fifo.push_back(code_hash);
+    else
+    {
+        s.map.erase(s.fifo[s.next]);
+        s.fifo[s.next] = code_hash;
+        s.next = (s.next + 1) % m_per_shard;
+    }
+    s.map.emplace(code_hash, std::move(code));
+}
+
 }  // namespace evmone
 
 extern "C" {

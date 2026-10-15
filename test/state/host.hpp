@@ -21,6 +21,7 @@ class Host : public evmc::Host
     const BlockHashes& m_block_hashes;
     const Transaction& m_tx;
     mutable bool m_coinbase_balance_read = false;
+    mutable std::vector<address> m_balance_reads;
     std::vector<Log> m_logs;
     /// get_tx_context()'s answer, computed on the first call: the block and the transaction do not
     /// change while the Host runs them, and each frame of the transaction that reads the context
@@ -42,6 +43,16 @@ public:
     /// an observation; a client that applies the fee as a commutative delta needs to know
     /// when the balance was read for real.
     [[nodiscard]] bool coinbase_balance_read() const noexcept { return m_coinbase_balance_read; }
+
+    /// Every address whose balance the transaction observed: read through
+    /// get_balance (BALANCE, SELFBALANCE, and the sufficiency checks of a
+    /// value-carrying CALL/CALLCODE and of a CREATE endowment, which call it), or
+    /// moved whole by SELFDESTRUCT. A balance not listed here was only credited
+    /// or debited, never looked at, so a client may apply it as a delta.
+    [[nodiscard]] std::vector<address> take_balance_reads() noexcept
+    {
+        return std::move(m_balance_reads);
+    }
 
     evmc::Result call(const evmc_message& msg) noexcept override;
 
