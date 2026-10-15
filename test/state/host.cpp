@@ -117,8 +117,8 @@ uint256be Host::get_balance(const address& addr) const noexcept
     if (balance_check_threshold != nullptr)
         m_balance_thresholds.push_back({addr, balance, *balance_check_threshold});
     else
-#endif
         m_balance_reads.push_back(addr);
+#endif
     return intx::be::store<uint256be>(balance);
 }
 
@@ -178,7 +178,9 @@ size_t Host::copy_code(const address& addr, size_t code_offset, uint8_t* buffer_
 
 bool Host::selfdestruct(const address& addr, const address& beneficiary) noexcept
 {
+#ifdef HOST_EXEC
     m_balance_reads.push_back(addr);  // its whole balance moves: an exact observation
+#endif
     auto& acc = m_state.get(addr);
     assert(!acc.nonexistent);
     const auto balance = acc.balance;

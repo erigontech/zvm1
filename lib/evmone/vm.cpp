@@ -157,6 +157,7 @@ bool VM::has_cached_execution() const noexcept
     return execute == static_cast<decltype(execute)>(baseline::execute);
 }
 
+#ifdef HOST_EXEC
 std::shared_ptr<const baseline::CodeAnalysis> SharedCodeCache::get(const evmc::bytes32& code_hash)
 {
     auto& s = shard(code_hash);
@@ -188,6 +189,8 @@ void SharedCodeCache::put(
     }
     s.map.emplace(code_hash, std::move(code));
 }
+
+#endif
 
 }  // namespace evmone
 

@@ -9,13 +9,15 @@
 #include "tracing.hpp"
 #include <evmc/evmc.h>
 
+#include <list>
+#include <vector>
+#ifdef HOST_EXEC
 #include <array>
 #include <atomic>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <vector>
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define EVMONE_CGOTO_SUPPORTED 0
@@ -86,6 +88,7 @@ public:
 };
 #endif
 
+#ifdef HOST_EXEC  // host builds only: guests are single-threaded and have no std::mutex
 /// A code-analysis cache shared by many VMs on many threads: analysis depends
 /// only on the code bytes, so it is valid across blocks, transactions and
 /// threads. Sharded by code hash, each shard under its own mutex, with FIFO
@@ -119,6 +122,8 @@ private:
     std::atomic<uint64_t> m_misses{0};
 };
 
+#endif
+
 /// The evmone EVMC instance.
 class VM : public evmc_vm
 {
@@ -128,7 +133,9 @@ public:
 private:
     std::vector<ExecutionState> m_execution_states;
     CodeCache m_code_cache;
+#ifdef HOST_EXEC
     SharedCodeCache* m_shared_code_cache = nullptr;
+#endif
     std::unique_ptr<Tracer> m_first_tracer;
 
 public:
@@ -178,11 +185,13 @@ public:
 
     void remove_tracers() noexcept { m_first_tracer.reset(); }
 
+#ifdef HOST_EXEC
     /// Use `cache` (shared, thread-safe) instead of this VM's own LRU. On a hit
     /// the code is still fetched through `get_code`, so a host that records
     /// which code a block read (a witness) sees exactly the reads it would see
     /// without the cache; only the analysis is skipped.
     void set_shared_code_cache(SharedCodeCache* cache) noexcept { m_shared_code_cache = cache; }
+#endif
 
     [[nodiscard]] Tracer* get_tracer() const noexcept { return m_first_tracer.get(); }
 };
