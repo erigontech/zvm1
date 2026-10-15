@@ -931,6 +931,7 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
     };
     receipt.coinbase_balance_read = host.coinbase_balance_read();
     receipt.balance_reads = host.take_balance_reads();
+    receipt.balance_thresholds = host.take_balance_thresholds();
     return receipt;
 }
 }  // namespace evmone::state

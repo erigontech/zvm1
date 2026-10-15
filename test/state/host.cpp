@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "host.hpp"
+#include <evmone/balance_observation.hpp>
 #include "precompiles.hpp"
 #include "system_contracts.hpp"
 #include <evmone/constants.hpp>
@@ -111,8 +112,14 @@ uint256be Host::get_balance(const address& addr) const noexcept
 {
     if (addr == m_block.coinbase)
         m_coinbase_balance_read = true;
-    m_balance_reads.push_back(addr);
-    return intx::be::store<uint256be>(m_state.get(addr).balance);
+    const intx::uint256 balance = m_state.get(addr).balance;
+#ifdef HOST_EXEC
+    if (balance_check_threshold != nullptr)
+        m_balance_thresholds.push_back({addr, balance, *balance_check_threshold});
+    else
+#endif
+        m_balance_reads.push_back(addr);
+    return intx::be::store<uint256be>(balance);
 }
 
 uint64_t Host::get_nonce(const address& addr) const noexcept

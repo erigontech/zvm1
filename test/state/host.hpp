@@ -22,6 +22,7 @@ class Host : public evmc::Host
     const Transaction& m_tx;
     mutable bool m_coinbase_balance_read = false;
     mutable std::vector<address> m_balance_reads;
+    mutable std::vector<BalanceThreshold> m_balance_thresholds;
     std::vector<Log> m_logs;
     /// get_tx_context()'s answer, computed on the first call: the block and the transaction do not
     /// change while the Host runs them, and each frame of the transaction that reads the context
@@ -52,6 +53,12 @@ public:
     [[nodiscard]] std::vector<address> take_balance_reads() noexcept
     {
         return std::move(m_balance_reads);
+    }
+
+    /// The sufficiency checks (balance >= value) made instead of reads.
+    [[nodiscard]] std::vector<BalanceThreshold> take_balance_thresholds() noexcept
+    {
+        return std::move(m_balance_thresholds);
     }
 
     evmc::Result call(const evmc_message& msg) noexcept override;

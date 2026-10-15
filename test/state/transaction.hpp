@@ -131,6 +131,15 @@ struct Log
 /// assigned in the single transaction execution context. There are also fields that are not a part
 /// of the RLP-encoded transaction receipts.
 /// TODO: Consider splitting the struct into two based on the duality explained above.
+/// A sufficiency check the transaction made on a balance: was the balance, as
+/// the transaction saw it at that point (`seen`), at least `at_least`?
+struct BalanceThreshold
+{
+    address addr;
+    intx::uint256 seen;
+    intx::uint256 at_least;
+};
+
 struct TransactionReceipt
 {
     Transaction::Type type = Transaction::Type::legacy;
@@ -157,6 +166,10 @@ struct TransactionReceipt
 
     /// Addresses whose balance the transaction observed (see Host::take_balance_reads).
     std::vector<address> balance_reads;
+
+    /// Balances the transaction only compared against a threshold (value-carrying calls,
+    /// CREATE endowments); not in balance_reads. Host builds only.
+    std::vector<BalanceThreshold> balance_thresholds;
 
     /// Root hash of the state after this transaction. Used only in old pre-Byzantium transactions.
     // std::optional<bytes32> post_state;
