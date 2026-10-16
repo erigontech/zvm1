@@ -153,10 +153,12 @@ public:
     evmc::Result execute_cached_code(evmc::Host& host, evmc_revision rev, const evmc_message& msg,
         const evmc::bytes32& code_hash, GetCode&& get_code) noexcept
     {
+#ifdef HOST_EXEC
+        // The code is fetched on every cached execution, hit or miss: a host that records
+        // code reads (a witness) sees the same reads with the caches on or off.
+        const auto code = get_code(msg.code_address);
         if (m_shared_code_cache != nullptr)
         {
-            // The code is fetched on a hit too: the host may record code reads.
-            const auto code = get_code(msg.code_address);
             auto sp = m_shared_code_cache->get(code_hash);
             if (sp == nullptr)
             {
@@ -166,10 +168,15 @@ public:
             return baseline::execute(
                 *this, evmc::Host::get_interface(), host.to_context(), rev, msg, *sp);
         }
+        const auto p = m_code_cache.get_or_analyze(code_hash, [&] { return baseline::analyze(code); });
+        return baseline::execute(
+            *this, evmc::Host::get_interface(), host.to_context(), rev, msg, *p);
+#else
         const auto p = m_code_cache.get_or_analyze(
             code_hash, [&] { return baseline::analyze(get_code(msg.code_address)); });
         return baseline::execute(
             *this, evmc::Host::get_interface(), host.to_context(), rev, msg, *p);
+#endif
     }
 
     [[nodiscard]] ExecutionState& get_execution_state(size_t depth) noexcept;

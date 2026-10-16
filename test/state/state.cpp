@@ -920,6 +920,7 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
     state.touch(block.coinbase).balance += gas_used * priority_gas_price;
 
     // Cumulative gas used is unknown in this scope.
+#ifdef HOST_EXEC
     TransactionReceipt receipt{
         .type = tx.type,
         .status = result.status_code,
@@ -931,7 +932,19 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
     };
     receipt.coinbase_balance_read = host.coinbase_balance_read();
     receipt.balance_reads = host.take_balance_reads();
+    receipt.nonce_reads = host.take_nonce_reads();
     receipt.balance_thresholds = host.take_balance_thresholds();
     return receipt;
+#else
+    return TransactionReceipt{
+        .type = tx.type,
+        .status = result.status_code,
+        .gas_used = gas_used,
+        .block_gas_used = block_gas_used,
+        .state_gas_used = state_gas_used,
+        .logs = host.take_logs(),
+        .state_diff = state.build_diff(rev),
+    };
+#endif
 }
 }  // namespace evmone::state

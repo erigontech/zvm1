@@ -110,20 +110,30 @@ evmc_storage_status Host::set_storage(
 
 uint256be Host::get_balance(const address& addr) const noexcept
 {
+#ifdef HOST_EXEC
     if (addr == m_block.coinbase)
         m_coinbase_balance_read = true;
+#endif
     const intx::uint256 balance = m_state.get(addr).balance;
 #ifdef HOST_EXEC
     if (balance_check_threshold != nullptr)
         m_balance_thresholds.push_back({addr, balance, *balance_check_threshold});
-    else
+    else if (m_balance_reads.empty() || m_balance_reads.back() != addr)  // SELFBALANCE in a loop
         m_balance_reads.push_back(addr);
+#else
+    (void)balance;
 #endif
     return intx::be::store<uint256be>(balance);
 }
 
 uint64_t Host::get_nonce(const address& addr) const noexcept
 {
+#ifdef HOST_EXEC
+    // CREATE derives the new address from it. The bump that follows is undone with the frame
+    // when that reverts, so the diff would not show that the nonce was looked at.
+    if (m_nonce_reads.empty() || m_nonce_reads.back() != addr)
+        m_nonce_reads.push_back(addr);
+#endif
     return m_state.get(addr).nonce;
 }
 

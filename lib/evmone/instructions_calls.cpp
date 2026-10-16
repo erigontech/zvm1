@@ -305,11 +305,7 @@ Result call_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noexce
         {
             msg.gas += CALL_STIPEND;
             gas_left += CALL_STIPEND;
-            const auto balance = [&] {
-                const BalanceCheckScope check{value};  // a sufficiency check, not a read
-                return intx::be::load<uint256>(state.host.get_balance(state.msg->recipient));
-            }();
-            if (balance < value)
+            if (balance_for_check(state.host, state.msg->recipient, value) < value)
             {
                 if (new_account_charged)
                     state.state_gas.refill(gas_left, NEW_ACCOUNT_STATE_GAS);
@@ -401,10 +397,7 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
     if (state.rev < EVMC_OSAKA && state.msg->depth >= 1024)
         return {EVMC_SUCCESS, gas_left};  // "Light" failure.
 
-    if (endowment != 0 && [&] {
-            const BalanceCheckScope check{endowment};  // a sufficiency check, not a read
-            return intx::be::load<uint256>(state.host.get_balance(state.msg->recipient));
-        }() < endowment)
+    if (endowment != 0 && balance_for_check(state.host, state.msg->recipient, endowment) < endowment)
         return {EVMC_SUCCESS, gas_left};  // "Light" failure.
 
     const auto& sender = state.msg->recipient;

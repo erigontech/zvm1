@@ -122,6 +122,17 @@ struct Log
     std::vector<bytes32> topics;
 };
 
+#ifdef HOST_EXEC
+/// A sufficiency check the transaction made on a balance: was the balance, as
+/// the transaction saw it at that point (`seen`), at least `at_least`?
+struct BalanceThreshold
+{
+    address addr;
+    intx::uint256 seen;
+    intx::uint256 at_least;
+};
+#endif
+
 /// Transaction Receipt
 ///
 /// This struct is used in two contexts:
@@ -131,15 +142,6 @@ struct Log
 /// assigned in the single transaction execution context. There are also fields that are not a part
 /// of the RLP-encoded transaction receipts.
 /// TODO: Consider splitting the struct into two based on the duality explained above.
-/// A sufficiency check the transaction made on a balance: was the balance, as
-/// the transaction saw it at that point (`seen`), at least `at_least`?
-struct BalanceThreshold
-{
-    address addr;
-    intx::uint256 seen;
-    intx::uint256 at_least;
-};
-
 struct TransactionReceipt
 {
     Transaction::Type type = Transaction::Type::legacy;
@@ -161,15 +163,20 @@ struct TransactionReceipt
     // BloomFilter logs_bloom_filter;
     StateDiff state_diff;
 
+#ifdef HOST_EXEC  // host builds only: what a client that reuses speculative results must check
     /// The executed code read the block beneficiary's balance (see Host::coinbase_balance_read).
     bool coinbase_balance_read = false;
 
     /// Addresses whose balance the transaction observed (see Host::take_balance_reads).
     std::vector<address> balance_reads;
 
+    /// Addresses whose nonce the transaction read (see Host::take_nonce_reads).
+    std::vector<address> nonce_reads;
+
     /// Balances the transaction only compared against a threshold (value-carrying calls,
-    /// CREATE endowments); not in balance_reads. Host builds only.
+    /// CREATE endowments); not in balance_reads.
     std::vector<BalanceThreshold> balance_thresholds;
+#endif
 
     /// Root hash of the state after this transaction. Used only in old pre-Byzantium transactions.
     // std::optional<bytes32> post_state;

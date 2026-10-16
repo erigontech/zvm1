@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <evmc/evmc.hpp>
 #include <intx/intx.hpp>
 
 namespace evmone
@@ -20,10 +21,21 @@ struct BalanceCheckScope
     BalanceCheckScope(const BalanceCheckScope&) = delete;
     BalanceCheckScope& operator=(const BalanceCheckScope&) = delete;
 };
-#else
-struct BalanceCheckScope
+
+/// The balance of `addr`, asked only to compare it with `at_least` (the sufficiency checks of
+/// a value-carrying call and of a CREATE endowment): a threshold for the host, not a read.
+[[gnu::always_inline]] inline intx::uint256 balance_for_check(
+    evmc::HostContext& host, const evmc::address& addr, const intx::uint256& at_least) noexcept
 {
-    explicit BalanceCheckScope(const intx::uint256&) noexcept {}
-};
+    const BalanceCheckScope check{at_least};
+    return intx::be::load<intx::uint256>(host.get_balance(addr));
+}
+#else
+/// Guests record nothing: this is the plain read the check always was.
+[[gnu::always_inline]] inline intx::uint256 balance_for_check(
+    evmc::HostContext& host, const evmc::address& addr, const intx::uint256&) noexcept
+{
+    return intx::be::load<intx::uint256>(host.get_balance(addr));
+}
 #endif
 }  // namespace evmone
