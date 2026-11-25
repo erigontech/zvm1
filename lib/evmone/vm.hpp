@@ -91,35 +91,64 @@ public:
 #ifdef HOST_EXEC  // host builds only: guests are single-threaded and have no std::mutex
 /// A code-analysis cache shared by many VMs on many threads: analysis depends
 /// only on the code bytes, so it is valid across blocks, transactions and
-/// threads. Sharded by code hash, each shard under its own mutex, with FIFO
-/// eviction at a fixed number of entries per shard.
+/// threads. Sharded by code hash, each shard under its own mutex, bounded by
+/// bytes and evicting the least recently used entry.
+///
+/// An entry is stored only when keccak256(code) equals the hash it is stored
+/// under, so code that a database returned wrong or empty is never cached: the
+/// caller still executes it (and fails the block's root check), but a re-run
+/// that reads the right code is not served the wrong analysis.
 class SharedCodeCache
 {
 public:
     static constexpr size_t SHARDS = 64;
 
-    explicit SharedCodeCache(size_t per_shard = 256) noexcept : m_per_shard{per_shard} {}
+    /// `budget_bytes` bounds the estimated memory of all entries (padded code,
+    /// jumpdest bitmap and bookkeeping). Each shard keeps at least its newest entry.
+    explicit SharedCodeCache(size_t budget_bytes = size_t{256} << 20) noexcept
+      : m_shard_budget{budget_bytes / SHARDS > 0 ? budget_bytes / SHARDS : 1}
+    {}
 
     std::shared_ptr<const baseline::CodeAnalysis> get(const evmc::bytes32& code_hash);
-    void put(const evmc::bytes32& code_hash, std::shared_ptr<const baseline::CodeAnalysis> code);
 
-    uint64_t hits() const noexcept { return m_hits.load(std::memory_order_relaxed); }
-    uint64_t misses() const noexcept { return m_misses.load(std::memory_order_relaxed); }
+    /// Analyzes `code` and returns the analysis. Stores it under `code_hash` only
+    /// if `code` is not empty and hashes to `code_hash`; if another thread stored
+    /// it first, returns that copy.
+    std::shared_ptr<const baseline::CodeAnalysis> put(
+        const evmc::bytes32& code_hash, bytes_view code);
+
+    uint64_t hits() const noexcept;
+    uint64_t misses() const noexcept;
+    uint64_t rejected() const noexcept;  ///< analyses not stored: empty or wrong code
+    size_t bytes() const noexcept;
+
+    /// The memory an entry for `code_size` bytes of code is charged.
+    static constexpr size_t cost(size_t code_size) noexcept
+    {
+        return code_size + code_size / 8 + 33 + 160;
+    }
 
 private:
-    struct Shard
+    struct Entry
     {
-        std::mutex mu;
-        std::unordered_map<evmc::bytes32, std::shared_ptr<const baseline::CodeAnalysis>> map;
-        std::vector<evmc::bytes32> fifo;  ///< insertion order, for eviction
-        size_t next = 0;                  ///< the fifo slot to evict next
+        evmc::bytes32 hash;
+        std::shared_ptr<const baseline::CodeAnalysis> analysis;
+        size_t cost;
+    };
+    struct alignas(64) Shard
+    {
+        mutable std::mutex mu;
+        std::list<Entry> lru;  ///< most recently used first
+        std::unordered_map<evmc::bytes32, std::list<Entry>::iterator> map;
+        size_t bytes = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t rejected = 0;
     };
     Shard& shard(const evmc::bytes32& h) noexcept { return m_shards[h.bytes[31] % SHARDS]; }
 
-    size_t m_per_shard;
+    size_t m_shard_budget;
     std::array<Shard, SHARDS> m_shards;
-    std::atomic<uint64_t> m_hits{0};
-    std::atomic<uint64_t> m_misses{0};
 };
 
 #endif
@@ -161,10 +190,7 @@ public:
         {
             auto sp = m_shared_code_cache->get(code_hash);
             if (sp == nullptr)
-            {
-                sp = std::make_shared<const baseline::CodeAnalysis>(baseline::analyze(code));
-                m_shared_code_cache->put(code_hash, sp);
-            }
+                sp = m_shared_code_cache->put(code_hash, code);
             return baseline::execute(
                 *this, evmc::Host::get_interface(), host.to_context(), rev, msg, *sp);
         }

@@ -9,6 +9,10 @@
 #include "vm.hpp"
 #include "baseline.hpp"
 #include <evmone/evmone.h>
+#ifdef HOST_EXEC
+#include <evmone_precompiles/keccak.hpp>
+#include <cstring>
+#endif
 #include <cassert>
 
 /// Whether the built-in tracers (the "trace", "histogram" and "opcode.count" options) are
@@ -165,29 +169,87 @@ std::shared_ptr<const baseline::CodeAnalysis> SharedCodeCache::get(const evmc::b
     const auto it = s.map.find(code_hash);
     if (it == s.map.end())
     {
-        m_misses.fetch_add(1, std::memory_order_relaxed);
+        ++s.misses;
         return nullptr;
     }
-    m_hits.fetch_add(1, std::memory_order_relaxed);
-    return it->second;
+    ++s.hits;
+    s.lru.splice(s.lru.begin(), s.lru, it->second);
+    return it->second->analysis;
 }
 
-void SharedCodeCache::put(
-    const evmc::bytes32& code_hash, std::shared_ptr<const baseline::CodeAnalysis> code)
+std::shared_ptr<const baseline::CodeAnalysis> SharedCodeCache::put(
+    const evmc::bytes32& code_hash, bytes_view code)
 {
+    auto analysis = std::make_shared<const baseline::CodeAnalysis>(baseline::analyze(code));
+    // Verify outside the lock; a miss is rare and one keccak pass is ~1 us per KiB.
+    const bool genuine =
+        !code.empty() &&
+        std::memcmp(ethash::keccak256(code.data(), code.size()).bytes, code_hash.bytes, 32) == 0;
     auto& s = shard(code_hash);
     std::lock_guard lk{s.mu};
-    if (s.map.contains(code_hash))
-        return;  // another thread analyzed it first; keep the first copy
-    if (s.fifo.size() < m_per_shard)
-        s.fifo.push_back(code_hash);
-    else
+    if (!genuine)
     {
-        s.map.erase(s.fifo[s.next]);
-        s.fifo[s.next] = code_hash;
-        s.next = (s.next + 1) % m_per_shard;
+        ++s.rejected;
+        return analysis;
     }
-    s.map.emplace(code_hash, std::move(code));
+    if (const auto it = s.map.find(code_hash); it != s.map.end())
+        return it->second->analysis;  // another thread analyzed it first; keep the first copy
+    const auto c = cost(code.size());
+    s.lru.push_front(Entry{code_hash, analysis, c});
+    s.map.emplace(code_hash, s.lru.begin());
+    s.bytes += c;
+    while (s.bytes > m_shard_budget && s.lru.size() > 1)
+    {
+        const auto& victim = s.lru.back();
+        s.bytes -= victim.cost;
+        s.map.erase(victim.hash);
+        s.lru.pop_back();
+    }
+    return analysis;
+}
+
+uint64_t SharedCodeCache::hits() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& s : m_shards)
+    {
+        std::lock_guard lk{s.mu};
+        n += s.hits;
+    }
+    return n;
+}
+
+uint64_t SharedCodeCache::misses() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& s : m_shards)
+    {
+        std::lock_guard lk{s.mu};
+        n += s.misses;
+    }
+    return n;
+}
+
+uint64_t SharedCodeCache::rejected() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& s : m_shards)
+    {
+        std::lock_guard lk{s.mu};
+        n += s.rejected;
+    }
+    return n;
+}
+
+size_t SharedCodeCache::bytes() const noexcept
+{
+    size_t n = 0;
+    for (const auto& s : m_shards)
+    {
+        std::lock_guard lk{s.mu};
+        n += s.bytes;
+    }
+    return n;
 }
 
 #endif
