@@ -21,6 +21,8 @@ target_sources(
     keccak.h
     keccak.hpp
     keccak.c
+    keccak4.hpp
+    keccak4.cpp
     pairing/bn254/fields.hpp
     pairing/bn254/pairing.cpp
     pairing/bn254/utils.hpp

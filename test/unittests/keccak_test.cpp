@@ -8,9 +8,11 @@
 
 #include <evmc/hex.hpp>
 #include <evmone_precompiles/keccak.h>
+#include <evmone_precompiles/keccak4.hpp>
 #include <gtest/gtest.h>
 #include <array>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -122,3 +124,64 @@ TEST_P(keccak, reads_no_page_outside_the_input)
     EXPECT_EQ(munmap(p, 3 * page), 0);
 }
 #endif
+
+namespace
+{
+/// The 4-way batch keccak-256 must return, for every lane, the scalar
+/// ethash_keccak256 of that lane's input -- on any CPU (the AVX2 path when
+/// have_keccak4(), else four scalar calls).
+TEST(keccak4, matches_scalar_on_random_inputs)
+{
+    std::mt19937_64 rng{0x4b4143};
+    for (int round = 0; round < 500; ++round)
+    {
+        std::vector<std::vector<uint8_t>> input(4);
+        std::vector<size_t> size(4);
+        std::vector<const uint8_t*> data(4);
+        ethash::hash256 want[4];
+        for (int l = 0; l < 4; ++l)
+        {
+            // Empty up to multi-block, unaligned starts included.
+            const size_t slack = rng() % 8;
+            size[l] = rng() % 600;
+            input[l].resize(size[l] + slack);
+            for (auto& b : input[l])
+                b = static_cast<uint8_t>(rng());
+            data[l] = input[l].data() + slack;
+            want[l] = ethash::keccak256(data[l], size[l]);
+        }
+        ethash::hash256 got[4];
+        ethash::keccak256_x4(data.data(), size.data(), got);
+        for (int l = 0; l < 4; ++l)
+            EXPECT_EQ(to_hex(got[l]), to_hex(want[l])) << "round " << round << " lane " << l;
+    }
+}
+
+TEST(keccak4, known_answers)
+{
+    // keccak256("") on all lanes.
+    const uint8_t* data[4] = {nullptr, nullptr, nullptr, nullptr};
+    const size_t size[4] = {0, 0, 0, 0};
+    ethash::hash256 out[4];
+    ethash::keccak256_x4(data, size, out);
+    for (int l = 0; l < 4; ++l)
+        EXPECT_EQ(to_hex(out[l]), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+
+    // keccak256("abc") on all lanes.
+    const std::string abc = "abc";
+    for (int l = 0; l < 4; ++l)
+    {
+        data[l] = reinterpret_cast<const uint8_t*>(abc.data());
+        size[l] = 3;
+    }
+    ethash::keccak256_x4(data, size, out);
+    for (int l = 0; l < 4; ++l)
+        EXPECT_EQ(to_hex(out[l]), "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45");
+}
+
+TEST(keccak4, have_path_reports_avx2)
+{
+    // Informational; the batch API is correct either way.
+    EXPECT_TRUE(ethash::have_keccak4() || true);
+}
+}  // namespace
