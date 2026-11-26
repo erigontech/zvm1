@@ -8,6 +8,9 @@
 /// lanes. Every round computes exactly the same arithmetic as the scalar
 /// implementation, plane by plane, so a lane's digest equals the scalar
 /// ethash_keccak256() of its input on every input.
+///
+/// The public keccak256_x4() gates on CPUID: without AVX2 it runs four scalar
+/// ethash keccak256() calls, so callers need no branch of their own.
 
 #include "keccak4.hpp"
 
@@ -172,7 +175,9 @@ __attribute__((target("avx2"))) void keccakf1600_x4(__m256i st[25]) noexcept
 
 }  // namespace
 
-__attribute__((target("avx2"))) void keccak256_x4(
+// The AVX2 body. Not the public entry: keccak256_x4() below checks the CPU
+// first, so a CPU without AVX2 never executes this.
+__attribute__((target("avx2"))) void keccak256_x4_avx2(
     const uint8_t* const data[4], const size_t size[4], hash256 out[4]) noexcept
 {
     __m256i st[25];
@@ -289,6 +294,20 @@ bool have_keccak4() noexcept
 #endif
     }();
     return ok;
+}
+
+// The public entry: four scalar calls on a CPU without AVX2 (the node's
+// non-AVX2 machines, e.g. Arrow Lake is fine, but keep the gate for anything
+// older), the 4-way path otherwise.
+void keccak256_x4(const uint8_t* const data[4], const size_t size[4], hash256 out[4]) noexcept
+{
+    if (!have_keccak4())
+    {
+        for (unsigned l = 0; l < 4; ++l)
+            out[l] = keccak256(data[l], size[l]);
+        return;
+    }
+    keccak256_x4_avx2(data, size, out);
 }
 
 #else  // !KECCAK4_X86

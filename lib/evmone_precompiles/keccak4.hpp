@@ -11,9 +11,9 @@
 /// extracted right after the permute that followed its last block), so every
 /// lane's digest is exactly ethash_keccak256(data, size) of its own input.
 ///
-/// Runtime selection: have_keccak4() is a CPUID check performed once. Where it
-/// is false (no AVX2), keccak256_x4 falls back to four scalar ethash
-/// keccak256() calls, so the results are bit-identical on any x86-64.
+/// Runtime selection inside keccak256_x4(): a CPUID check performed once;
+/// without AVX2 it runs four scalar ethash keccak256() calls, so callers need
+/// no branch of their own and results are bit-identical on any x86-64.
 
 #pragma once
 
