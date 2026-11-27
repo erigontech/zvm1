@@ -296,9 +296,8 @@ bool have_keccak4() noexcept
     return ok;
 }
 
-// The public entry: four scalar calls on a CPU without AVX2 (the node's
-// non-AVX2 machines, e.g. Arrow Lake is fine, but keep the gate for anything
-// older), the 4-way path otherwise.
+// The public entry: the 4-way AVX2 path where the CPU has it, four scalar
+// calls otherwise (production x86-64-v3 machines without AVX2 included).
 void keccak256_x4(const uint8_t* const data[4], const size_t size[4], hash256 out[4]) noexcept
 {
     if (!have_keccak4())
