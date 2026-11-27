@@ -286,7 +286,7 @@ __attribute__((target("avx2"))) void keccak256_x4_avx2(
 bool have_keccak4() noexcept
 {
     static const bool ok = [] {
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") != 0;
 #else
