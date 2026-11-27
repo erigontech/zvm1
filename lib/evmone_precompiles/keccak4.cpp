@@ -55,14 +55,23 @@ __attribute__((target("avx2"))) inline __m256i chi(__m256i b0, __m256i b1, __m25
 
 __attribute__((target("avx2"))) void keccakf1600_x4(__m256i st[25]) noexcept
 {
+    // The round reads every word of one state and writes every word of the
+    // other (ping-pong): writing the output planes back into st in place is
+    // WRONG -- plane y=0 overwrites st[0..4] before plane y=1 reads st[3] and
+    // plane y=2 reads st[1] (the scalar reference never aliases: its round
+    // reads E-locals while writing A-planes). 24 rounds ping-pong, so the
+    // final state lands back in st.
+    __m256i e[25];
     for (unsigned n = 0; n < 24; ++n)
     {
+        const __m256i* A = (n & 1) != 0 ? e : st;  // this round reads A
+        __m256i* E = (n & 1) != 0 ? st : e;        // and writes the other
         // Theta: lane-aligned column parities C[x].
-        const __m256i c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
-        const __m256i c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
-        const __m256i c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
-        const __m256i c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
-        const __m256i c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+        const __m256i c0 = A[0] ^ A[5] ^ A[10] ^ A[15] ^ A[20];
+        const __m256i c1 = A[1] ^ A[6] ^ A[11] ^ A[16] ^ A[21];
+        const __m256i c2 = A[2] ^ A[7] ^ A[12] ^ A[17] ^ A[22];
+        const __m256i c3 = A[3] ^ A[8] ^ A[13] ^ A[18] ^ A[23];
+        const __m256i c4 = A[4] ^ A[9] ^ A[14] ^ A[19] ^ A[24];
         // D[x] = C[x-1] ^ ROT(C[x+1], 1).
         const __m256i d0 = c4 ^ rol64(c1, 1);
         const __m256i d1 = c0 ^ rol64(c2, 1);
@@ -76,72 +85,72 @@ __attribute__((target("avx2"))) void keccakf1600_x4(__m256i st[25]) noexcept
         {
             // y=0: Ba=A[0][0]^D0; Be=rot(A[1][1]^D1,44); Bi=rot(A[2][2]^D2,43);
             //      Bo=rot(A[3][3]^D3,21); Bu=rot(A[4][4]^D4,14)
-            const __m256i b0 = st[0] ^ d0;
-            const __m256i b1 = rol64(st[6] ^ d1, 44);
-            const __m256i b2 = rol64(st[12] ^ d2, 43);
-            const __m256i b3 = rol64(st[18] ^ d3, 21);
-            const __m256i b4 = rol64(st[24] ^ d4, 14);
-            st[0] = chi(b0, b1, b2) ^ _mm256_set1_epi64x(static_cast<long long>(kRC[n]));
-            st[1] = chi(b1, b2, b3);
-            st[2] = chi(b2, b3, b4);
-            st[3] = chi(b3, b4, b0);
-            st[4] = chi(b4, b0, b1);
+            const __m256i b0 = A[0] ^ d0;
+            const __m256i b1 = rol64(A[6] ^ d1, 44);
+            const __m256i b2 = rol64(A[12] ^ d2, 43);
+            const __m256i b3 = rol64(A[18] ^ d3, 21);
+            const __m256i b4 = rol64(A[24] ^ d4, 14);
+            E[0] = chi(b0, b1, b2) ^ _mm256_set1_epi64x(static_cast<long long>(kRC[n]));
+            E[1] = chi(b1, b2, b3);
+            E[2] = chi(b2, b3, b4);
+            E[3] = chi(b3, b4, b0);
+            E[4] = chi(b4, b0, b1);
         }
         {
             // y=1: B0=rot(A[3][0]^D3,28); B1=rot(A[4][1]^D4,20); B2=rot(A[0][2]^D0,3);
             //      B3=rot(A[1][3]^D1,45); B4=rot(A[2][4]^D2,61)
-            const __m256i b0 = rol64(st[3] ^ d3, 28);
-            const __m256i b1 = rol64(st[9] ^ d4, 20);
-            const __m256i b2 = rol64(st[10] ^ d0, 3);
-            const __m256i b3 = rol64(st[16] ^ d1, 45);
-            const __m256i b4 = rol64(st[22] ^ d2, 61);
-            st[5] = chi(b0, b1, b2);
-            st[6] = chi(b1, b2, b3);
-            st[7] = chi(b2, b3, b4);
-            st[8] = chi(b3, b4, b0);
-            st[9] = chi(b4, b0, b1);
+            const __m256i b0 = rol64(A[3] ^ d3, 28);
+            const __m256i b1 = rol64(A[9] ^ d4, 20);
+            const __m256i b2 = rol64(A[10] ^ d0, 3);
+            const __m256i b3 = rol64(A[16] ^ d1, 45);
+            const __m256i b4 = rol64(A[22] ^ d2, 61);
+            E[5] = chi(b0, b1, b2);
+            E[6] = chi(b1, b2, b3);
+            E[7] = chi(b2, b3, b4);
+            E[8] = chi(b3, b4, b0);
+            E[9] = chi(b4, b0, b1);
         }
         {
             // y=2: B0=rot(A[1][0]^D1,1); B1=rot(A[2][1]^D2,6); B2=rot(A[3][2]^D3,25);
             //      B3=rot(A[4][3]^D4,8); B4=rot(A[0][4]^D0,18)
-            const __m256i b0 = rol64(st[1] ^ d1, 1);
-            const __m256i b1 = rol64(st[7] ^ d2, 6);
-            const __m256i b2 = rol64(st[13] ^ d3, 25);
-            const __m256i b3 = rol64(st[19] ^ d4, 8);
-            const __m256i b4 = rol64(st[20] ^ d0, 18);
-            st[10] = chi(b0, b1, b2);
-            st[11] = chi(b1, b2, b3);
-            st[12] = chi(b2, b3, b4);
-            st[13] = chi(b3, b4, b0);
-            st[14] = chi(b4, b0, b1);
+            const __m256i b0 = rol64(A[1] ^ d1, 1);
+            const __m256i b1 = rol64(A[7] ^ d2, 6);
+            const __m256i b2 = rol64(A[13] ^ d3, 25);
+            const __m256i b3 = rol64(A[19] ^ d4, 8);
+            const __m256i b4 = rol64(A[20] ^ d0, 18);
+            E[10] = chi(b0, b1, b2);
+            E[11] = chi(b1, b2, b3);
+            E[12] = chi(b2, b3, b4);
+            E[13] = chi(b3, b4, b0);
+            E[14] = chi(b4, b0, b1);
         }
         {
             // y=3: B0=rot(A[4][0]^D4,27); B1=rot(A[0][1]^D0,36); B2=rot(A[1][2]^D1,10);
             //      B3=rot(A[2][3]^D2,15); B4=rot(A[3][4]^D3,56)
-            const __m256i b0 = rol64(st[4] ^ d4, 27);
-            const __m256i b1 = rol64(st[5] ^ d0, 36);
-            const __m256i b2 = rol64(st[11] ^ d1, 10);
-            const __m256i b3 = rol64(st[17] ^ d2, 15);
-            const __m256i b4 = rol64(st[23] ^ d3, 56);
-            st[15] = chi(b0, b1, b2);
-            st[16] = chi(b1, b2, b3);
-            st[17] = chi(b2, b3, b4);
-            st[18] = chi(b3, b4, b0);
-            st[19] = chi(b4, b0, b1);
+            const __m256i b0 = rol64(A[4] ^ d4, 27);
+            const __m256i b1 = rol64(A[5] ^ d0, 36);
+            const __m256i b2 = rol64(A[11] ^ d1, 10);
+            const __m256i b3 = rol64(A[17] ^ d2, 15);
+            const __m256i b4 = rol64(A[23] ^ d3, 56);
+            E[15] = chi(b0, b1, b2);
+            E[16] = chi(b1, b2, b3);
+            E[17] = chi(b2, b3, b4);
+            E[18] = chi(b3, b4, b0);
+            E[19] = chi(b4, b0, b1);
         }
         {
             // y=4: B0=rot(A[2][0]^D2,62); B1=rot(A[3][1]^D3,55); B2=rot(A[4][2]^D4,39);
             //      B3=rot(A[0][3]^D0,41); B4=rot(A[1][4]^D1,2)
-            const __m256i b0 = rol64(st[2] ^ d2, 62);
-            const __m256i b1 = rol64(st[8] ^ d3, 55);
-            const __m256i b2 = rol64(st[14] ^ d4, 39);
-            const __m256i b3 = rol64(st[15] ^ d0, 41);
-            const __m256i b4 = rol64(st[22] ^ d1, 2);
-            st[20] = chi(b0, b1, b2);
-            st[21] = chi(b1, b2, b3);
-            st[22] = chi(b2, b3, b4);
-            st[23] = chi(b3, b4, b0);
-            st[24] = chi(b4, b0, b1);
+            const __m256i b0 = rol64(A[2] ^ d2, 62);
+            const __m256i b1 = rol64(A[8] ^ d3, 55);
+            const __m256i b2 = rol64(A[14] ^ d4, 39);
+            const __m256i b3 = rol64(A[15] ^ d0, 41);
+            const __m256i b4 = rol64(A[21] ^ d1, 2);
+            E[20] = chi(b0, b1, b2);
+            E[21] = chi(b1, b2, b3);
+            E[22] = chi(b2, b3, b4);
+            E[23] = chi(b3, b4, b0);
+            E[24] = chi(b4, b0, b1);
         }
     }
 }
