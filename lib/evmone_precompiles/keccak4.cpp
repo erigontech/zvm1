@@ -94,7 +94,7 @@ __attribute__((target("avx2"))) void keccakf1600_x4(__m256i st[25]) noexcept
             const __m256i b1 = rol64(st[9] ^ d4, 20);
             const __m256i b2 = rol64(st[10] ^ d0, 3);
             const __m256i b3 = rol64(st[16] ^ d1, 45);
-            const __m256i b4 = rol64(st[21] ^ d2, 61);
+            const __m256i b4 = rol64(st[22] ^ d2, 61);
             st[5] = chi(b0, b1, b2);
             st[6] = chi(b1, b2, b3);
             st[7] = chi(b2, b3, b4);
