@@ -2908,16 +2908,18 @@ using u64 = uint64_t;
 /// A 32-bit word of a uint<N> (stored as 64-bit words): may alias them.
 typedef uint32_t __attribute__((may_alias)) w32;
 
-/// Leading zeros of each non-zero byte value.
+/// Leading zeros of each non-zero byte value, and those of 1 for 0: clz_nonzero(0) gives 31, so
+/// mulmod_reduce() takes a modulus of 0 for 2^0, and both give the remainder 0.
 inline constexpr auto clz_byte_table = []() noexcept {
     std::array<uint8_t, 256> table{};
+    table[0] = 7;
     for (size_t i = 1; i < table.size(); ++i)
         table[i] = static_cast<uint8_t>(std::countl_zero(static_cast<uint8_t>(i)));
     return table;
 }();
 
-/// Leading zeros of a non-zero word (0 would give 24): 2 compare-and-shift steps bring its top
-/// set bit into the top byte, and the table counts the rest in place of 3 more steps. libgcc's
+/// Leading zeros of a non-zero word (0 gives 31, as 1 does): 2 compare-and-shift steps bring its
+/// top set bit into the top byte, and the table counts the rest in place of 3 more steps. libgcc's
 /// __clzsi2 is a call, around which the caller spills its live registers.
 constexpr unsigned clz_nonzero(u32 x) noexcept
 {
@@ -3171,11 +3173,21 @@ template <size_t W>
     return n;
 }
 
+/// As above for a divisor, but 1 for 0: divide() with ZeroDivisor gives 0 for it.
+template <size_t W>
+[[gnu::always_inline]] inline size_t divisor_words(const w32* w) noexcept
+{
+    size_t n = W;
+    while (n > 1 && w[n - 1] == 0)
+        --n;
+    return n;
+}
+
 /// x / y into qw[0..M/32) with WithQuot and x % y into rw[0..N/32) with WithRem, for x of m and
-/// y of n significant words (n != 0). Either result may be y itself: y is read in full (the
-/// normalized divisor is built from it) before the first store to qw or rw, and x is never a
-/// result.
-template <unsigned M, unsigned N, bool WithQuot, bool WithRem>
+/// y of n significant words (n != 0). With ZeroDivisor y may also be 0, of 1 word: both results are
+/// then 0. Either result may be y itself: y is read in full (the normalized divisor is built from
+/// it) before the first store to qw or rw, and x is never a result.
+template <unsigned M, unsigned N, bool WithQuot, bool WithRem, bool ZeroDivisor = false>
 [[gnu::always_inline]] inline void divide(
     const w32* uw, size_t m, const w32* vw, w32* qw, w32* rw, size_t n) noexcept
 {
@@ -3264,6 +3276,11 @@ template <unsigned M, unsigned N, bool WithQuot, bool WithRem>
     if (n == 1)
     {
         const auto d = dn[0];
+        if constexpr (ZeroDivisor)
+        {
+            if (d == 0) [[unlikely]]  // y = 0: both results are 0, zeroed above.
+                return;
+        }
         const auto v = reciprocal_2by1(d);
         u32 rem = un[ulen - 1];
         for (size_t i = ulen - 1; i-- != 0;)
@@ -3302,6 +3319,9 @@ template <unsigned M, unsigned N, bool WithQuot, bool WithRem>
     }
     else
     {
+        // GCC does not derive this range past the return of udiv() for n == 0, and without it the
+        // loops over the divisor's words get a remainder dispatch on every quotient digit.
+        INTX_REQUIRE(n >= 3 && n <= VW);
         udivrem_knuth<WithQuot>(qw, un, ulen, dn, n);
         if constexpr (WithRem)
             unnormalize(rw, un, n, shift);
@@ -3317,24 +3337,23 @@ constexpr div_result<uint<M>, uint<N>> udivrem(const uint<M>& x, const uint<N>& 
     // The quotient digits and the remainder go straight into the result. Every path returns this
     // one object, so GCC builds it in the caller's return slot (NRVO) instead of copying it there.
     div_result<uint<M>, uint<N>> res{uninit_uint<uint<M>>(), uninit_uint<uint<N>>()};
-    size_t n = N / 32;
-    while (n > 0 && vw[n - 1] == 0)
-        --n;
+    const size_t n = divisor_words<N / 32>(vw);
     const w32* const uw = reinterpret_cast<const w32*>(&x);
-    divide<M, N, true, true>(uw, significant_words<M / 32>(uw), vw,
+    divide<M, N, true, true, true>(uw, significant_words<M / 32>(uw), vw,
         reinterpret_cast<w32*>(&res.quot), reinterpret_cast<w32*>(&res.rem), n);
     return res;
 }
 
-/// r = x % y, where r may be y itself. The remainder alone, in place: no quotient digits, no
-/// result copy.
+/// r = x % y (0 for y = 0), where r may be y itself. The remainder alone, in place: no quotient
+/// digits, no result copy.
 template <unsigned M, unsigned N>
 [[gnu::noinline]] void urem(const uint<M>& x, const uint<N>& y, uint<N>& r) noexcept
 {
     const w32* const vw = reinterpret_cast<const w32*>(&y);
-    const size_t n = significant_words<N / 32>(vw);
+    const size_t n = divisor_words<N / 32>(vw);
     const w32* const uw = reinterpret_cast<const w32*>(&x);
-    divide<M, N, false, true>(uw, significant_words<M / 32>(uw), vw, nullptr, reinterpret_cast<w32*>(&r), n);
+    divide<M, N, false, true, true>(
+        uw, significant_words<M / 32>(uw), vw, nullptr, reinterpret_cast<w32*>(&r), n);
 }
 
 /// As above for x of m significant words, which the caller has just counted.
@@ -3346,11 +3365,16 @@ template <unsigned M, unsigned N>
         reinterpret_cast<w32*>(&r), significant_words<N / 32>(vw));
 }
 
-/// q = x / y, where q may be y itself and y has n significant words (the caller knows: it has
-/// just looked at all of them).
+/// q = x / y (0 for y = 0), where q may be y itself and y has n significant words (the caller
+/// knows: it has just looked at all of them).
 template <unsigned N>
 [[gnu::noinline]] void udiv(const uint<N>& x, const uint<N>& y, uint<N>& q, size_t n) noexcept
 {
+    if (n == 0) [[unlikely]]  // A division by 0 gives 0.
+    {
+        q = 0;
+        return;
+    }
     const w32* const uw = reinterpret_cast<const w32*>(&x);
     divide<N, N, true, false>(uw, significant_words<N / 32>(uw), reinterpret_cast<const w32*>(&y),
         reinterpret_cast<w32*>(&q), nullptr, n);
@@ -3525,12 +3549,12 @@ inline constexpr u32 p256_words[8] = {
     }
 }
 
-/// m = x * y % m from the 512-bit product p, into m's slot (m != 0). The moduli the corpus
-/// multiplies by with a sparse form get a closed form in place of the Knuth division: the NIST
-/// P-256 prime, 2^256 - 1 and powers of two. A product below m is its own remainder. Everything
-/// else goes to urem with the product's length, which is scanned here once. All of m is read before
-/// the first store into it, and the closed forms read only p. Every path ends in a tail call, so
-/// there is no frame.
+/// m = x * y % m from the 512-bit product p, into m's slot (0 for m == 0, which the power-of-two
+/// form takes for 2^0). The moduli the corpus multiplies by with a sparse form get a closed form in
+/// place of the Knuth division: the NIST P-256 prime, 2^256 - 1 and powers of two. A product below
+/// m is its own remainder. Everything else goes to urem with the product's length, which is scanned
+/// here once. All of m is read before the first store into it, and the closed forms read only p.
+/// Every path ends in a tail call, so there is no frame.
 [[gnu::noinline]] inline void mulmod_reduce(const uint<512>& p, uint<256>& m) noexcept
 {
     const w32* const pw = reinterpret_cast<const w32*>(&p);
