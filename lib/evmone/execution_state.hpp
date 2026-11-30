@@ -16,19 +16,14 @@
 
 namespace evmone
 {
-namespace advanced
-{
-struct AdvancedCodeAnalysis;
-}
-namespace baseline
-{
-class CodeAnalysis;
-}
-
 using evmc::bytes;
 using evmc::bytes_view;
 using intx::uint256;
 
+namespace baseline
+{
+class CodeAnalysis;
+}
 
 /// Provides memory for EVM stack.
 class StackSpace
@@ -73,6 +68,8 @@ class Memory
     };
 
     /// Owned pointer to allocated memory.
+    // TODO: Use a dedicated byte type for the data, e.g. enum class Byte : uint8_t. Stores through
+    // uint8_t or std::byte may alias any object, the memory size included; such stores cannot.
     std::unique_ptr<uint8_t[], FreeDeleter> m_data;
 
     /// The "virtual" size of the memory.
@@ -104,8 +101,8 @@ class Memory
     void zero_words(size_t index, size_t count) noexcept
     {
 #if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
-        // Word stores, as in grow(), rather than a memset call. One pointer for all of them: the
-        // stores may alias m_data itself.
+        // Word stores, as in grow_within_capacity(), rather than a memset call. One pointer for
+        // all of them: the stores may alias m_data itself.
         wl::word_t* const w = reinterpret_cast<wl::word_t*>(&m_data[index]);
         for (size_t i = 0; i < 8 * count; ++i)
             w[i] = 0;
@@ -114,6 +111,7 @@ class Memory
 #endif
     }
 
+    // TODO: Allocate the data aligned to 32 bytes, with allocate_at_least(), instead of realloc().
     void allocate_capacity() noexcept
     {
         m_data.reset(static_cast<uint8_t*>(std::realloc(m_data.release(), m_capacity)));
@@ -122,6 +120,56 @@ class Memory
 #ifdef EVMONE_WORD_LAYOUT
         assert(wl::is_aligned4(m_data.get()));
 #endif
+    }
+
+    /// Returns the pointer to the data at the offset, a multiple of 32, so aligned as the data.
+    [[nodiscard, gnu::returns_nonnull]] uint8_t* aligned_at(size_t offset) noexcept
+    {
+        assert(offset % 32 == 0);
+        assert(offset < m_capacity);
+        return std::assume_aligned<alignof(std::max_align_t)>(&m_data[offset]);
+    }
+
+    /// grow() within the capacity.
+    void grow_within_capacity(size_t new_size) noexcept
+    {
+#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
+        // Every size is a multiple of 32 and m_data comes from the 8-aligned allocator, so the new
+        // extent is whole, word-aligned 32-byte words: store them inline, rather than calling
+        // memset for the usual 1 to 3 of them. Not through aligned_at(): its alignment is above
+        // the allocator's.
+        wl::word_t* w = reinterpret_cast<wl::word_t*>(&m_data[m_size]);
+        wl::word_t* const end = reinterpret_cast<wl::word_t*>(&m_data[new_size]);
+        // Not unrolled further: the growth is one 32-byte word 72% of the time, and GCC's 8-way
+        // unrolling of this loop spent 8 instructions per call picking the remainder's entry.
+#pragma GCC unroll 1
+        do
+        {
+#pragma GCC unroll 8
+            for (size_t i = 0; i < 8; ++i)
+                w[i] = 0;
+            w += 8;
+        } while (w != end);
+#else
+        std::memset(aligned_at(m_size), 0, new_size - m_size);
+#endif
+        set_size(new_size, new_size - 31);  // new_size exceeds the old size: it is at least 32.
+    }
+
+    /// grow() past the capacity. Out of line, so that the growths within the capacity pay nothing
+    /// for the realloc() call.
+    [[gnu::noinline]] void grow_capacity(size_t new_size) noexcept
+    {
+        m_capacity *= 2;  // Double the capacity.
+
+        if (m_capacity < new_size)  // If not enough.
+        {
+            // Set capacity to required size rounded to multiple of page_size.
+            m_capacity = ((new_size + (page_size - 1)) / page_size) * page_size;
+        }
+
+        allocate_capacity();
+        grow_within_capacity(new_size);
     }
 
 public:
@@ -143,6 +191,9 @@ public:
         return m_lim;
     }
 
+    /// Returns the size of the allocated memory.
+    [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
+
     /// Grows the memory to the given size. The extent is filled with zeros.
     ///
     /// @param new_size  New memory size. Must be larger than the current size and multiple of 32.
@@ -154,42 +205,11 @@ public:
         // Allow only growing memory. Include hint for optimizing compiler.
         INTX_REQUIRE(new_size > m_size);
 
-        if (new_size > m_capacity)
-        {
-            m_capacity *= 2;  // Double the capacity.
-
-            if (m_capacity < new_size)  // If not enough.
-            {
-                // Set capacity to required size rounded to multiple of page_size.
-                m_capacity = ((new_size + (page_size - 1)) / page_size) * page_size;
-            }
-
-            allocate_capacity();
-        }
-#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
-        // Every size is a multiple of 32 and m_data comes from the 8-aligned allocator, so the new
-        // extent is whole, word-aligned 32-byte words: store them inline, rather than calling
-        // memset for the usual 1 to 3 of them.
-        wl::word_t* w = reinterpret_cast<wl::word_t*>(&m_data[m_size]);
-        wl::word_t* const end = reinterpret_cast<wl::word_t*>(&m_data[new_size]);
-        // Not unrolled further: the growth is one 32-byte word 72% of the time, and GCC's 8-way
-        // unrolling of this loop spent 8 instructions per call picking the remainder's entry.
-#pragma GCC unroll 1
-        do
-        {
-#pragma GCC unroll 8
-            for (size_t i = 0; i < 8; ++i)
-                w[i] = 0;
-            w += 8;
-        } while (w != end);
-#else
-        std::memset(&m_data[m_size], 0, new_size - m_size);
-#endif
-        set_size(new_size, new_size - 31);  // new_size exceeds the old size: it is at least 32.
+        if (new_size > m_capacity) [[unlikely]]
+            grow_capacity(new_size);
+        else
+            grow_within_capacity(new_size);
     }
-
-    /// The size of the allocation: never below its initial page.
-    [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
 
     /// Grows the memory by one word for a 32-byte store at @p offset in (size() - 32, size()],
     /// within the capacity; the caller charges the gas. The store writes [offset, offset + 32)
@@ -223,6 +243,13 @@ public:
 class ExecutionState
 {
 public:
+    /// The executed code, without the padding Baseline adds after it.
+    bytes_view code;
+
+    /// Baseline's code analysis, set by its execute(). The jumps check their destinations through
+    /// it, because the JUMPDEST scan may run on demand (see baseline::CodeAnalysis).
+    const baseline::CodeAnalysis* baseline_analysis = nullptr;
+
     int64_t gas_refund = 0;
     Memory memory;
     const evmc_message* msg = nullptr;
@@ -236,6 +263,7 @@ public:
     /// and CALL and CREATE receive its evmc::Result without the C round trip.
     evmc::Host* cpp_host = nullptr;
     evmc_revision rev = {};
+    evmc_status_code status = EVMC_SUCCESS;
 #ifdef EVMONE_WORD_LAYOUT
     wl::ReturnData return_data;
     /// The init code of the frame's CREATE in byte order, for as long as the call that runs it.
@@ -243,11 +271,6 @@ public:
 #else
     bytes return_data;
 #endif
-
-    /// Reference to original EVM code.
-    bytes_view original_code;
-
-    evmc_status_code status = EVMC_SUCCESS;
     size_t output_offset = 0;
     size_t output_size = 0;
 
@@ -255,14 +278,6 @@ private:
     evmc_tx_context m_tx = {};
 
 public:
-    /// Pointer to code analysis.
-    /// This should be set and used internally by execute() function of a particular interpreter.
-    union
-    {
-        const baseline::CodeAnalysis* baseline = nullptr;
-        const advanced::AdvancedCodeAnalysis* advanced;
-    } analysis{};
-
     /// The frame's state-gas counters (EIP-8037).
     StateGas state_gas;
 
@@ -276,12 +291,12 @@ public:
     ExecutionState(const evmc_message& message, evmc_revision revision,
         const evmc_host_interface& host_interface, evmc_host_context* host_ctx,
         bytes_view _code) noexcept
-      : msg{&message},
+      : code{_code},
+        msg{&message},
         cd_lim{calldata_limit(message)},
         host{host_interface, host_ctx},
         cpp_host{cpp_host_of(host_interface, host_ctx)},
         rev{revision},
-        original_code{_code},
         state_gas{{.left = message.state_gas}}
     {}
 
@@ -299,7 +314,7 @@ public:
         cpp_host = cpp_host_of(host_interface, host_ctx);
         rev = revision;
         return_data.clear();
-        original_code = _code;
+        code = _code;
         status = EVMC_SUCCESS;
         output_offset = 0;
         output_size = 0;

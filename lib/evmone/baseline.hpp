@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "bitset_span.hpp"
 #include <evmc/evmc.hpp>
 #include <evmc/utils.h>
 #include <algorithm>
@@ -42,50 +43,6 @@ namespace evmone
 using evmc::bytes_view;
 class ExecutionState;
 class VM;
-
-/// A span type for a bitset.
-struct BitsetSpan
-{
-    // On rv32im, 64-bit shift/mask/load in test() costs ~6-8 instructions per JUMP/JUMPI.
-    // Using 32-bit words makes each bitset access a single-instruction shift, AND, and load.
-#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
-    using word_type = uint32_t;
-#else
-    using word_type = uint64_t;
-#endif
-    static constexpr size_t WORD_BITS = sizeof(word_type) * 8;
-
-    word_type* m_array = nullptr;
-
-    explicit BitsetSpan(word_type* array) noexcept : m_array{array} {}
-
-    [[nodiscard]] bool test(size_t index) const noexcept
-    {
-        // Shift the word down to the bit instead of materializing a mask to test against.
-        return ((m_array[index / WORD_BITS] >> (index % WORD_BITS)) & 1) != 0;
-    }
-
-    void set(size_t index) const noexcept
-    {
-        const auto& [word, bit_mask] = get_ref(index);
-        word |= bit_mask;
-    }
-
-private:
-    struct Ref
-    {
-        word_type& word_ref;
-        word_type bit_mask;
-    };
-
-    [[nodiscard, gnu::always_inline]] Ref get_ref(size_t index) const noexcept
-    {
-        const auto word_index = index / WORD_BITS;
-        const auto bit_index = index % WORD_BITS;
-        const auto bit_mask = word_type{1} << bit_index;
-        return {m_array[word_index], bit_mask};
-    }
-};
 
 namespace baseline
 {

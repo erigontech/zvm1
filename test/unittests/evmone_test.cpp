@@ -9,7 +9,7 @@
 
 TEST(evmone, info)
 {
-    auto vm = evmc::VM{evmc_create_evmone()};
+    const auto vm = evmc::VM{evmc_create_evmone()};
     EXPECT_STREQ(vm.name(), "evmone");
     EXPECT_STREQ(vm.version(), PROJECT_VERSION);
     EXPECT_TRUE(vm.is_abi_compatible());
@@ -74,4 +74,10 @@ TEST(evmone, set_option_cgoto)
 #else
     EXPECT_EQ(vm.set_option("cgoto", "no"), EVMC_SET_OPTION_INVALID_NAME);
 #endif
+}
+
+TEST(evmone, set_option_opcode_count)
+{
+    evmc::VM vm{evmc_create_evmone()};
+    EXPECT_EQ(vm.set_option("opcode.count", ""), EVMC_SET_OPTION_SUCCESS);
 }
