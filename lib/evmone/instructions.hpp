@@ -209,9 +209,9 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
 
     // Use unsigned arithmetic to avoid signed division overhead on rv32im.
     // new_size is at most 2 * max_buffer_size, so the word counts stay below 2^28.
+#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     const auto new_words = static_cast<uint32_t>((new_size + (word_size - 1)) / word_size);
     const auto current_words = static_cast<uint32_t>(memory.size() >> 5);  // / 32
-#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     if (new_words < 65536) [[likely]]
     {
         // Below 2 MB of memory both squares fit 32 bits, so the cost does: on rv32 this is one
@@ -230,22 +230,39 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
             memory.grow(static_cast<size_t>(new_words) * word_size);
         return gas_left;
     }
+#else
+    // 64-bit word counts elsewhere: on rv64 the 32-bit ones would cost a zero-extension each, and
+    // the new size a mask.
+    const uint64_t new_words = (new_size + (word_size - 1)) / word_size;
+    const uint64_t current_words = memory.size() / word_size;
 #endif
     // The square must be computed in 64 bits: it wraps uint32 once memory crosses
     // 2MB (65536 words), which turns the cost delta negative-then-huge and OOGs the
     // frame. On rv32im a 32x32->64 multiply is still a single mul/mulhu pair.
-    const auto new_cost =
-        3 * static_cast<uint64_t>(new_words) + (static_cast<uint64_t>(new_words) * new_words >> 9);  // / 512
-    const auto current_cost =
-        3 * static_cast<uint64_t>(current_words) + (static_cast<uint64_t>(current_words) * current_words >> 9);
+    const auto new_words64 = static_cast<uint64_t>(new_words);
+    const auto current_words64 = static_cast<uint64_t>(current_words);
+    const auto new_cost = 3 * new_words64 + (new_words64 * new_words64 >> 9);  // / 512
+    const auto current_cost = 3 * current_words64 + (current_words64 * current_words64 >> 9);
     const auto cost = static_cast<int64_t>(new_cost - current_cost);
 
     gas_left -= cost;
     // TODO: With 32-bit size_t, a new size of 2^32 bytes or more wraps around here and the memory
     // access goes out of bounds. This needs about 3.5e13 gas, far above real gas limits.
     if (gas_left >= 0) [[likely]]
-        memory.grow(static_cast<size_t>(new_words) * word_size);
+        memory.grow(static_cast<size_t>(new_words64 * word_size));
     return gas_left;
+}
+
+/// The memory cost of a growth by one word, for a memory of n words.
+///
+/// From n to n + 1 words the memory cost grows by 3 + (n + 1)^2 / 512 - n^2 / 512.
+/// With n^2 = 512q + r, (n + 1)^2 = 512q + r + 2n + 1, so the growth is
+/// (r + 2n + 1 + 3 * 512) / 512. Only r = n^2 % 512 is needed, so n^2 may wrap around
+/// and 32-bit arithmetic is exact: offsets and sizes are limited to 32 bits, so the
+/// memory has at most 2^28 words.
+constexpr uint32_t one_word_growth_cost(uint32_t n) noexcept
+{
+    return (n * n % 512 + 2 * n + 1 + 3 * 512) / 512;
 }
 
 /// Grows EVM memory and checks its cost.
@@ -254,7 +271,8 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
 /// - making check_memory() too costly to inline,
 /// - making mload()/mstore()/mstore8() too costly to inline.
 ///
-/// The most common growth, by one word within the capacity, is made here. Any other goes to
+/// A growth by one word within the capacity is made here: MSTORE makes its own
+/// (check_memory_for_mstore()), so these come mostly from the copies and MLOAD. Any other goes to
 /// grow_memory_general(), out of line, so that this function saves no callee-saved registers.
 ///
 /// @param new_size  The memory size needed, larger than the current one.
@@ -267,22 +285,27 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
     assert(new_size > size);
     if (new_size <= size + word_size && size + word_size <= memory.capacity()) [[likely]]
     {
-        // From n to n + 1 words the memory cost grows by 3 + (n + 1)^2 / 512 - n^2 / 512.
-        // With n^2 = 512q + r, (n + 1)^2 = 512q + r + 2n + 1, so the growth is
-        // (r + 2n + 1 + 3 * 512) / 512. Only r = n^2 % 512 is needed, so n^2 may wrap around
-        // and 32-bit arithmetic is exact: offsets and sizes are limited to 32 bits, so the
-        // memory has at most 2^28 words.
         const auto n = static_cast<uint32_t>(size / word_size);
-        const auto cost = (n * n % 512 + 2 * n + 1 + 3 * 512) / 512;
+        const auto cost = one_word_growth_cost(n);
         gas_left -= int64_t{cost};
-        // TODO: An MSTORE starting at the memory end overwrites the whole new word, so its growth
-        // could skip the zeroing, in a path of its own that knows the offset. MSTORE makes nearly
-        // all the growths (MLOAD rarely grows the memory).
         if (gas_left >= 0) [[likely]]
             memory.grow(size + word_size);
         return gas_left;
     }
     return grow_memory_general(gas_left, memory, new_size);
+}
+
+/// Whether the offset of a memory access exceeds max_buffer_size, which fails the access.
+///
+/// Not offset > max_buffer_size: the branch-free intx comparison takes more instructions with
+/// GCC, and this check almost never fails, so its branches are predicted. Not the condition
+/// returned either: GCC guesses its branches even and keeps that guess where it inlines this,
+/// while it guesses an early return unlikely, as in the memory checks themselves.
+[[gnu::always_inline]] inline bool exceeds_max_buffer_size(const uint256& offset) noexcept
+{
+    if (((offset[3] | offset[2] | offset[1]) != 0) || (offset[0] > max_buffer_size))
+        return true;  // NOLINT(readability-simplify-boolean-expr)
+    return false;
 }
 
 /// Check memory requirements of a reasonable size.
@@ -309,9 +332,7 @@ inline bool check_memory(
     }
     return true;
 #else
-    // Not offset > max_buffer_size: the branch-free intx comparison takes more instructions
-    // with GCC, and this check almost never fails, so its branches are predicted.
-    if (((offset[3] | offset[2] | offset[1]) != 0) || (offset[0] > max_buffer_size))
+    if (exceeds_max_buffer_size(offset))
         return false;
 
     const auto new_size = static_cast<uint64_t>(offset) + size;
@@ -376,9 +397,7 @@ inline bool check_memory(
 
 /// check_memory32() for the 32 bytes of MSTORE. A store starting at or below the end of the memory
 /// grows it by one word (85% of MSTORE's growths on mainnet blocks), which is made here rather
-/// than in grow_memory(). From n to n + 1 words the cost is 3 + (n + 1)^2 / 512 - n^2 / 512
-/// (floored divisions), that is 3 + (n^2 % 512 + 2n + 1) / 512, and n^2 % 512 is the low 9 bits
-/// of the wrapped 32-bit square: exact at any size.
+/// than in grow_memory().
 inline bool check_memory_for_mstore(
     int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
 {
@@ -396,7 +415,7 @@ inline bool check_memory_for_mstore(
         if (w0 <= size && size + word_size <= memory.capacity())
         {
             const auto n = static_cast<uint32_t>(size >> 5);
-            const auto cost = 3 + ((((n * n) & 511) + 2 * n + 1) >> 9);
+            const auto cost = one_word_growth_cost(n);
             // A plain 64-bit subtraction: a deduct_gas()-style low-word update keeps gas_left in a
             // register pair across every MSTORE.
             if ((gas_left -= cost) < 0)
@@ -405,7 +424,72 @@ inline bool check_memory_for_mstore(
         }
         else
         {
-            gas_left = grow_memory(gas_left, memory, uint64_t{w0} + 32);
+            // Not by one word within the capacity: the general growth, without grow_memory()'s
+            // test for it.
+            gas_left = grow_memory_general(gas_left, memory, uint64_t{w0} + 32);
+            if (gas_left < 0) [[unlikely]]
+                return false;
+        }
+    }
+    at = w0;
+    return true;
+}
+#else
+/// check_memory() for a 32-byte access (MLOAD), which also gives the offset it checked.
+///
+/// The access lies inside the memory when the offset is below Memory::limit32(): one compare,
+/// where the size test adds 32 to the offset first.
+[[gnu::always_inline]] inline bool check_memory32(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    if (exceeds_max_buffer_size(offset))
+        return false;
+
+    const auto w0 = static_cast<size_t>(offset[0]);
+    if (w0 >= memory.limit32())
+    {
+        gas_left = grow_memory(gas_left, memory, uint64_t{w0} + 32);
+        if (gas_left < 0) [[unlikely]]
+            return false;
+    }
+    at = w0;
+    return true;
+}
+
+/// check_memory32() for the 32 bytes of MSTORE, which grows the memory by one word itself when the
+/// store starts at most at the memory end, as the rv32 version above: no call, and no zeroing of
+/// the new word when the store starts at the end.
+inline bool check_memory_for_mstore(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    if (exceeds_max_buffer_size(offset))
+        return false;
+
+    const auto w0 = static_cast<size_t>(offset[0]);
+    if (w0 >= memory.limit32()) [[unlikely]]
+    {
+        const auto size = memory.size();
+        if (w0 <= size && size + word_size <= memory.capacity())
+        {
+            const auto n = static_cast<uint32_t>(size >> 5);
+            const auto cost = one_word_growth_cost(n);
+            if ((gas_left -= cost) < 0)
+                return false;
+            memory.grow_word_for_store(w0);
+        }
+        else if (w0 == 0x40 && size == 0)
+        {
+            // Solidity's prologue mstore(0x40, 0x80) as the frame's first memory access, which the
+            // rv32 PUSH1+MSTORE fusion takes too: 0 to 3 words cost 3 * 3 + 3^2 / 512 = 9 gas.
+            if ((gas_left -= 9) < 0)
+                return false;
+            memory.grow_empty_for_store_at_64();
+        }
+        else
+        {
+            // Not by one word within the capacity: the general growth, without grow_memory()'s
+            // test for it.
+            gas_left = grow_memory_general(gas_left, memory, uint64_t{w0} + 32);
             if (gas_left < 0) [[unlikely]]
                 return false;
         }
@@ -1954,15 +2038,9 @@ inline Result mload(StackTop stack, int64_t gas_left, ExecutionState& state) noe
 {
     auto& index = stack.top();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
     size_t at = 0;
     if (!check_memory32(gas_left, state.memory, index, at))
         return {EVMC_OUT_OF_GAS, gas_left};
-#else
-    if (!check_memory(gas_left, state.memory, index, 32))
-        return {EVMC_OUT_OF_GAS, gas_left};
-    const auto at = static_cast<size_t>(index);
-#endif
 
 #ifdef EVMONE_WORD_LAYOUT
     wl::load_u256(index, &state.memory[at]);
@@ -1972,22 +2050,19 @@ inline Result mload(StackTop stack, int64_t gas_left, ExecutionState& state) noe
     return {EVMC_SUCCESS, gas_left};
 }
 
-inline Result mstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
+/// Always inlined: with the one-word growth of check_memory_for_mstore() in it, GCC takes it out
+/// of the interpreter loop on rv64, and every MSTORE pays for the call.
+[[gnu::always_inline]] inline Result mstore(
+    StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
     const auto& index = stack.pop();
     const auto& value = stack.pop();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
     // The fast path leaves a new word the store covers whole unzeroed: the store below writes
     // all 32 bytes.
     size_t at = 0;
     if (!check_memory_for_mstore(gas_left, state.memory, index, at))
         return {EVMC_OUT_OF_GAS, gas_left};
-#else
-    if (!check_memory(gas_left, state.memory, index, 32))
-        return {EVMC_OUT_OF_GAS, gas_left};
-    const auto at = static_cast<size_t>(index);
-#endif
 
 #ifdef EVMONE_WORD_LAYOUT
     wl::store_u256(&state.memory[at], value);

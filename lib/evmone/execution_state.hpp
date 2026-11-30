@@ -107,7 +107,9 @@ class Memory
         for (size_t i = 0; i < 8 * count; ++i)
             w[i] = 0;
 #else
-        std::memset(&m_data[index], 0, 32 * count);
+        // A word at a time: GCC stores a 32-byte memset inline, but may call memset for more.
+        for (size_t i = 0; i < count; ++i)
+            std::memset(aligned_at(index + 32 * i), 0, 32);
 #endif
     }
 
@@ -151,7 +153,19 @@ class Memory
             w += 8;
         } while (w != end);
 #else
-        std::memset(aligned_at(m_size), 0, new_size - m_size);
+        // Inline stores, as on rv32, rather than a memset call for the usual 1 to 3 words. One
+        // pointer for all of them: the stores may alias m_data itself.
+        using word64 [[gnu::may_alias]] = uint64_t;
+        word64* w = reinterpret_cast<word64*>(aligned_at(m_size));
+        word64* const end = w + (new_size - m_size) / sizeof(word64);
+#pragma GCC unroll 1
+        do
+        {
+#pragma GCC unroll 4
+            for (size_t i = 0; i < 4; ++i)
+                w[i] = 0;
+            w += 4;
+        } while (w != end);
 #endif
         set_size(new_size, new_size - 31);  // new_size exceeds the old size: it is at least 32.
     }
