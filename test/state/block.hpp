@@ -31,6 +31,13 @@ struct Withdrawal
     }
 };
 
+/// Accounts credited with the fees that Ethereum burns.
+struct FeeCollectors
+{
+    address base;                ///< Gets gas_used * base_fee of each transaction.
+    std::optional<address> blob;  ///< Gets the blob fee of each blob transaction.
+};
+
 struct BlockInfo
 {
     int64_t number = 0;
@@ -63,6 +70,9 @@ struct BlockInfo
 
     /// Blob gas price from EIP-4844, computed from excess_blob_gas.
     std::optional<intx::uint256> blob_base_fee;
+
+    /// Fee recipients; both fees are burnt when unset.
+    std::optional<FeeCollectors> fee_collectors;
 
     /// The beacon chain slot number (EIP-7843). Absent before Amsterdam.
     std::optional<uint64_t> slot_number;

@@ -833,6 +833,15 @@ StateDiff finalize(const StateView& state_view, evmc_revision rev, const address
     return state.build_diff(rev);
 }
 
+[[gnu::noinline, gnu::cold]] static void credit_fee_collectors(State& state, const BlockInfo& block,
+    const Transaction& tx, int64_t gas_used, uint64_t base_fee)
+{
+    const auto& collectors = *block.fee_collectors;
+    state.touch(collectors.base).balance += uint256{static_cast<uint64_t>(gas_used)} * base_fee;
+    if (collectors.blob.has_value() && tx.type == Transaction::Type::blob)
+        state.touch(*collectors.blob).balance += uint256{tx.blob_gas_used()} * *block.blob_base_fee;
+}
+
 TransactionReceipt transition(const StateView& state_view, const BlockInfo& block,
     const BlockHashes& block_hashes, const Transaction& tx, evmc_revision rev, evmc::VM& vm,
     const TransactionProperties& tx_props)
@@ -918,6 +927,8 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
 
     sender_acc.balance += tx_max_cost - gas_used * effective_gas_price;
     state.touch(block.coinbase).balance += gas_used * priority_gas_price;
+    if (block.fee_collectors.has_value()) [[unlikely]]
+        credit_fee_collectors(state, block, tx, gas_used, base_fee);
 
     // Cumulative gas used is unknown in this scope.
 #ifdef HOST_EXEC
