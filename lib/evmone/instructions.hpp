@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "abort_watch.hpp"
 #include "baseline.hpp"
 #include "constants.hpp"
 #include "execution_state.hpp"
@@ -1356,6 +1357,7 @@ inline Result keccak256_general(
 
 inline Result keccak256(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     const auto& index = stack.pop();
     auto& size = stack.top();
 
@@ -1438,6 +1440,7 @@ inline void address(StackTop stack, ExecutionState& state) noexcept
 
 inline Result balance(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     auto& x = stack.top();
     const auto addr = intx::be::trunc<evmc::address>(x);
 
@@ -1751,6 +1754,7 @@ inline void slotnum(StackTop stack, ExecutionState& state) noexcept
 
 inline Result extcodesize(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     auto& x = stack.top();
     const auto addr = intx::be::trunc<evmc::address>(x);
 
@@ -1766,6 +1770,7 @@ inline Result extcodesize(StackTop stack, int64_t gas_left, ExecutionState& stat
 
 inline Result extcodecopy(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     const auto addr = intx::be::trunc<evmc::address>(stack.pop());
     const auto& mem_index = stack.pop();
     const auto& input_index = stack.pop();
@@ -1854,6 +1859,7 @@ inline Result returndatacopy(StackTop stack, int64_t gas_left, ExecutionState& s
 
 inline Result extcodehash(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     auto& x = stack.top();
     const auto addr = intx::be::trunc<evmc::address>(x);
 

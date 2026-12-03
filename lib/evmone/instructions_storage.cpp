@@ -104,6 +104,7 @@ constexpr auto SSTORE_COSTS = []() noexcept {
 
 Result sload(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     auto& x = stack.top();
     // The conversion writes all 32 bytes, so the key needs no zero-initialization. Words of
     // zero are skipped on rv32: most keys and values have few significant words.
@@ -151,6 +152,7 @@ Result sload(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 
 Result sstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     if (state.in_static_mode())
         return {EVMC_STATIC_MODE_VIOLATION, gas_left};
 

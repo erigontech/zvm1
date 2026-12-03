@@ -169,6 +169,7 @@ consteval evmc_call_kind to_call_kind(Opcode op) noexcept
 template <Opcode Op>
 Result call_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     static_assert(
         Op == OP_CALL || Op == OP_CALLCODE || Op == OP_DELEGATECALL || Op == OP_STATICCALL);
 
@@ -365,6 +366,7 @@ template Result call_impl<OP_CALLCODE>(
 template <Opcode Op>
 Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     static_assert(Op == OP_CREATE || Op == OP_CREATE2);
 
     if (state.in_static_mode())
