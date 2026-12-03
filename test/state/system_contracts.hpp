@@ -68,6 +68,7 @@ struct RequestsResult
     evmc_revision rev, evmc::VM& vm);
 
 /// Calls `target` from SYSTEM_ADDRESS with the system call gas and no value.
+/// On failure state is dirty; discard it.
 ///
 /// @return The result, or nullopt with the state untouched when the target has no code.
 [[nodiscard]] std::optional<evmc::Result> system_call(State& state, const BlockInfo& block,
