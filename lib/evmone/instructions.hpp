@@ -2135,6 +2135,7 @@ inline void tload(StackTop stack, ExecutionState& state) noexcept
 
 inline Result tstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     if (state.in_static_mode())
         return {EVMC_STATIC_MODE_VIOLATION, gas_left};
 
@@ -2470,6 +2471,7 @@ inline Result mcopy(StackTop stack, int64_t gas_left, ExecutionState& state) noe
 template <size_t NumTopics>
 inline Result log(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+    EVMONE_ABORT_POINT(gas_left);
     static_assert(NumTopics <= 4);
 
     if (state.in_static_mode())
@@ -2547,6 +2549,10 @@ inline constexpr auto revert = return_impl<EVMC_REVERT>;
 
 inline TermResult selfdestruct(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
+#ifdef HOST_EXEC
+    if (::evmone::abort_requested())
+        return {EVMC_FAILURE, gas_left};
+#endif
     if (state.in_static_mode())
         return {EVMC_STATIC_MODE_VIOLATION, gas_left};
 

@@ -319,6 +319,7 @@ Result call_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noexce
         return {EVMC_SUCCESS, gas_left};  // "Light" failure.
 
     auto result = host_call(state, msg);
+    EVMONE_ABORT_UNWIND(gas_left);
 #ifdef EVMONE_WORD_LAYOUT
     state.return_data.take(result);
 #else
@@ -456,6 +457,7 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
 #endif
 
     auto result = host_call(state, msg);
+    EVMONE_ABORT_UNWIND(gas_left);
     gas_left -= msg.gas - result.gas_left;
     state.gas_refund += result.gas_refund;
     absorb_child_state_gas(gas_left, state, result);
