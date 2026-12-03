@@ -154,6 +154,16 @@ std::variant<RequestsResult, std::error_code> system_call_block_end(const StateV
     return RequestsResult{state.build_diff(rev), requests};
 }
 
+std::optional<evmc::Result> system_call(State& state, const BlockInfo& block,
+    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm, const address& target,
+    bytes_view input)
+{
+    const auto code = state.get_code(target);
+    if (code.empty())
+        return std::nullopt;
+    return execute_system_call(state, block, block_hashes, rev, vm, target, code, input);
+}
+
 void emit_transfer_log(
     std::vector<Log>& logs, const address& sender, const address& recipient, const uint256& amount)
 {

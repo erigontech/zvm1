@@ -6,6 +6,7 @@
 #include "requests.hpp"
 #include "transaction.hpp"
 #include <evmc/evmc.hpp>
+#include <optional>
 #include <system_error>
 #include <variant>
 
@@ -39,6 +40,7 @@ struct BlockInfo;
 struct StateDiff;
 class BlockHashes;
 class StateView;
+class State;
 
 /// Performs the system call: invokes system contracts that have to be executed
 /// at the start of the block.
@@ -64,6 +66,13 @@ struct RequestsResult
 [[nodiscard]] std::variant<RequestsResult, std::error_code> system_call_block_end(
     const StateView& state_view, const BlockInfo& block, const BlockHashes& block_hashes,
     evmc_revision rev, evmc::VM& vm);
+
+/// Calls `target` from SYSTEM_ADDRESS with the system call gas and no value.
+///
+/// @return The result, or nullopt with the state untouched when the target has no code.
+[[nodiscard]] std::optional<evmc::Result> system_call(State& state, const BlockInfo& block,
+    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm, const address& target,
+    bytes_view input);
 
 /// Emit an ETH transfer log (LOG3) from SYSTEM_ADDRESS for a value transfer (EIP-7708).
 void emit_transfer_log(
