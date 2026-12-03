@@ -157,6 +157,11 @@ static inline __attribute__((always_inline)) void syscall_keccak_permute(uint64_
             state[i] = buf[i];
     }
 }
+#elif defined(ZISK)
+static inline __attribute__((always_inline)) void syscall_keccak_permute(uint64_t state[25])
+{
+    asm volatile("csrs 0x800, %0" : : "r"(state) : "memory");
+}
 #endif
 
 // Provide __has_attribute macro if not defined.
@@ -214,6 +219,18 @@ static inline __attribute__((always_inline)) void syscall_keccak_permute(uint64_
 #define NO_SANITIZE_ADDRESS __attribute__((no_sanitize_address))
 #else
 #define NO_SANITIZE_ADDRESS
+#endif
+
+// ASan builds read inputs exactly.
+#if defined(__SANITIZE_ADDRESS__)
+#define KECCAK_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KECCAK_ASAN 1
+#endif
+#endif
+#ifndef KECCAK_ASAN
+#define KECCAK_ASAN 0
 #endif
 
 #define WORD_SIZE sizeof(uint64_t)
@@ -450,6 +467,9 @@ static inline ALWAYS_INLINE void absorb_words(uint64_t* state, size_t words, str
     if (r->misalign == 0)
     {
         const uint8_t* const data = r->data;
+#if defined(ZISK)
+#pragma GCC unroll 16
+#endif
         for (size_t i = 0; i < words; ++i)
             state[i] ^= load_le_word(data + i * WORD_SIZE);
         r->data = data + words * WORD_SIZE;
@@ -460,6 +480,16 @@ static inline ALWAYS_INLINE void absorb_words(uint64_t* state, size_t words, str
             state[i] ^= read_unaligned_word(r);
     }
 }
+
+#if defined(ZISK)
+/// One 17-word block, fully unrolled.
+static inline ALWAYS_INLINE void absorb_block_ptr(uint64_t* state, const uint8_t* data)
+{
+#pragma GCC unroll 17
+    for (size_t i = 0; i < 17; ++i)
+        state[i] ^= load_le_word(data + i * WORD_SIZE);
+}
+#endif
 
 /// Rotates the bits of x left by the count value specified by s.
 /// The s must be in range <0, 64> exclusively, otherwise the result is undefined.
@@ -707,7 +737,7 @@ static void keccakf1600_generic(uint64_t state[25])
 
 /// The pointer to the best Keccak-f[1600] function implementation,
 /// selected during runtime initialization.
-#if defined(SP1TURBO) || defined(SP1) || defined(AIRBENDER)
+#if defined(SP1TURBO) || defined(SP1) || defined(AIRBENDER) || defined(ZISK)
 /// Not a pointer: GCC will not inline the syscall through one, leaving a call and a return
 /// around the four instructions of the ecall. Nothing selects another implementation here.
 #define keccakf1600_best syscall_keccak_permute
@@ -746,6 +776,21 @@ static inline ALWAYS_INLINE void absorb_input(
 {
     struct word_reader reader = init_word_reader(data, size, misalign);
 
+#if defined(ZISK)
+    if (misalign == 0 && block_words == 17)
+    {
+        const uint8_t* base = reader.data;
+        while (size >= block_words * WORD_SIZE)
+        {
+            absorb_block_ptr(state, base);
+            keccakf1600_best(state);
+            base += block_words * WORD_SIZE;
+            size -= block_words * WORD_SIZE;
+        }
+        reader.data = base;
+    }
+    else
+#endif
     while (size >= block_words * WORD_SIZE)
     {
         absorb_words(state, block_words, &reader);
@@ -770,6 +815,12 @@ static inline ALWAYS_INLINE void absorb_input(
     // Absorb last 0–7 bytes of input + the padding byte.
     const uint8_t* const tail = reader.data;
     uint64_t last_word = (uint64_t)0x01 << (size * 8);
+#if defined(ZISK) && !KECCAK_ASAN
+    // Cheaper than bytes; aligned, so never faults.
+    if (misalign == 0 && size != 0)
+        last_word |= load_le_word(tail) & (last_word - 1);
+    else
+#endif
     for (size_t i = 0; i < size; ++i)
         last_word |= (uint64_t)tail[i] << (i * 8);
     state[last_words] ^= last_word;
@@ -791,6 +842,32 @@ static NO_INLINE NO_SANITIZE_ADDRESS void absorb_input_unaligned(
 typedef uint64_t __attribute__((may_alias)) keccak_word64;
 #else
 typedef uint64_t keccak_word64;
+#endif
+
+#if defined(ZISK)
+/// DMA copy; opaque n stops LTO re-inline.
+static NO_INLINE void* zisk_dma(void* dst, const void* src, size_t n)
+{
+    __asm__("" : "+r"(n));
+    return memcpy(dst, src, n);
+}
+
+/// Short input: stores plus pad, no XOR.
+static inline ALWAYS_INLINE void keccak_build_short(uint64_t* state, const uint8_t* data, size_t size)
+{
+    const size_t words = size / WORD_SIZE;
+    const size_t rem = size % WORD_SIZE;
+    const uint64_t bit = (uint64_t)1 << (rem * 8);
+    // Zero first: tail word copy is partial.
+    __builtin_memset(state + words, 0, (25 - words) * WORD_SIZE);
+    // Exact length: never reads past the input.
+    if (size != 0)
+        zisk_dma(state, data, size);
+    if (rem != 0)
+        state[words] |= bit;
+    else
+        state[words] = bit;
+}
 #endif
 
 static inline ALWAYS_INLINE void keccak(
@@ -825,6 +902,28 @@ static inline ALWAYS_INLINE void keccak(
     }
     else
         buf_zero_all();
+#elif defined(ZISK)
+    uint64_t state[25];
+    const unsigned misalign = (unsigned)((uintptr_t)data % WORD_SIZE);
+    if (misalign != 0)
+    {
+        // Zero state: one memset, not 25 stores.
+        __builtin_memset(state, 0, 25 * WORD_SIZE);
+        absorb_input_unaligned(state, block_words, data, size, misalign);
+    }
+    else if (size >= block_words * WORD_SIZE)
+    {
+        // Zero state: first block is a copy.
+        zisk_dma(state, data, block_words * WORD_SIZE);
+        __builtin_memset(state + block_words, 0, (25 - block_words) * WORD_SIZE);
+        keccakf1600_best(state);
+        // Blocks are 8-B multiples; alignment kept.
+        data += block_words * WORD_SIZE;
+        size -= block_words * WORD_SIZE;
+        absorb_input(state, block_words, data, size, 0);
+    }
+    else
+        keccak_build_short(state, data, size);
 #elif KECCAK_INLINE_STATE_CLEAR
     uint64_t state[25];
     clear_state(state);
@@ -832,6 +931,7 @@ static inline ALWAYS_INLINE void keccak(
     uint64_t state[25] = {0};
 #endif
 
+#if !defined(ZISK)
     // Off the strict targets this is a constant 0, folding the word reader down to a plain load.
     const unsigned misalign =
         KECCAK_STRICT_ALIGNMENT ? (unsigned)((uintptr_t)data % WORD_SIZE) : 0;
@@ -839,6 +939,7 @@ static inline ALWAYS_INLINE void keccak(
         absorb_input(state, block_words, data, size, 0);
     else
         absorb_input_unaligned(state, block_words, data, size, misalign);
+#endif
 
     state[block_words - 1] ^= 0x8000000000000000;  // Last block bit flip.
 
@@ -847,8 +948,12 @@ static inline ALWAYS_INLINE void keccak(
     // No out: the caller reads the hash where it is (AIRBENDER, state in buf[]).
     if (out)
     {
+#if defined(ZISK)
+        __builtin_memcpy(out, state, hash_size);
+#else
         for (size_t i = 0; i < (hash_size / WORD_SIZE); ++i)
             out[i] = to_le64(state[i]);
+#endif
     }
 }
 
@@ -1023,8 +1128,32 @@ union ethash_hash256 ethash_keccak256_snap(
     for (size_t i = 0; i < 4; ++i)
         hash.word64s[i] = to_le64(buf[i]);
 #else
+#if defined(ZISK)
+    uint64_t state[25];
+#else
     uint64_t state[25] = {0};
+#endif
     struct word_reader reader = {data, 0, 0};
+#if defined(ZISK)
+    if (blocks != 0)
+    {
+        // Zero state: first block is a copy.
+        zisk_dma(state, data, block_words * WORD_SIZE);
+        __builtin_memset(state + block_words, 0, (25 - block_words) * WORD_SIZE);
+        keccakf1600_best(state);
+        const uint8_t* base = data + block_words * WORD_SIZE;
+        for (size_t b = 1; b < blocks; ++b)
+        {
+            absorb_block_ptr(state, base);
+            keccakf1600_best(state);
+            base += block_words * WORD_SIZE;
+        }
+        reader.data = base;
+    }
+    else
+        __builtin_memset(state, 0, 25 * WORD_SIZE);
+    zisk_dma(slot, state, 25 * WORD_SIZE);
+#else
     for (size_t b = 0; b < blocks; ++b)
     {
         absorb_words(state, block_words, &reader);
@@ -1032,6 +1161,7 @@ union ethash_hash256 ethash_keccak256_snap(
     }
     for (size_t i = 0; i < 25; ++i)
         slot[i] = state[i];
+#endif
     absorb_input(state, block_words, reader.data, size - blocks * block_words * WORD_SIZE, 0);
     state[block_words - 1] ^= 0x8000000000000000;
     keccakf1600_best(state);
@@ -1072,6 +1202,97 @@ union ethash_hash256 ethash_keccak256_resume(
     return hash;
 }
 
+union ethash_hash256 ethash_keccak256_cap(const uint8_t* data, size_t size,
+    const uint64_t* init, size_t init_blocks, size_t capture_at, uint64_t* out_state)
+{
+    union ethash_hash256 hash;
+    const size_t block_words = (1600 - 256 * 2) / 8 / WORD_SIZE;
+    uint64_t state[25];
+    size_t depth;
+    const uint8_t* d;
+    size_t sz;
+    if (init_blocks == 0)
+    {
+        // Zero state: first block copies, not XORs.
+#if defined(ZISK)
+        zisk_dma(state, data, block_words * WORD_SIZE);
+#else
+        __builtin_memcpy(state, data, block_words * WORD_SIZE);
+#endif
+        __builtin_memset(state + block_words, 0, (25 - block_words) * WORD_SIZE);
+        keccakf1600_best(state);
+        depth = 1;
+        if (depth == capture_at)
+            __builtin_memcpy(out_state, state, 25 * WORD_SIZE);
+        d = data + block_words * WORD_SIZE;
+        sz = size - block_words * WORD_SIZE;
+    }
+    else
+    {
+#if defined(ZISK)
+        zisk_dma(state, init, 25 * WORD_SIZE);
+#else
+        __builtin_memcpy(state, init, 25 * WORD_SIZE);
+#endif
+        depth = init_blocks;
+        d = data + init_blocks * block_words * WORD_SIZE;
+        sz = size - init_blocks * block_words * WORD_SIZE;
+    }
+    struct word_reader reader = init_word_reader(d, sz, 0);
+    // No capture bookkeeping in the hot loop.
+    const size_t nb_total = sz / (block_words * WORD_SIZE);
+    const size_t nb_to_capture =
+        capture_at > depth ? capture_at - depth : nb_total;
+    const size_t nb_a = nb_to_capture < nb_total ? nb_to_capture : nb_total;
+#if defined(ZISK)
+    const uint8_t* base = d;
+    for (size_t b = 0; b < nb_a; ++b)
+    {
+        absorb_block_ptr(state, base);
+        keccakf1600_best(state);
+        base += block_words * WORD_SIZE;
+    }
+#else
+    for (size_t b = 0; b < nb_a; ++b)
+    {
+        absorb_words(state, block_words, &reader);
+        keccakf1600_best(state);
+    }
+#endif
+    depth += nb_a;
+    if (depth == capture_at)
+        __builtin_memcpy(out_state, state, 25 * WORD_SIZE);
+#if defined(ZISK)
+    for (size_t b = nb_a; b < nb_total; ++b)
+    {
+        absorb_block_ptr(state, base);
+        keccakf1600_best(state);
+        base += block_words * WORD_SIZE;
+    }
+    reader.data = base;
+#else
+    for (size_t b = nb_a; b < nb_total; ++b)
+    {
+        absorb_words(state, block_words, &reader);
+        keccakf1600_best(state);
+    }
+#endif
+    sz -= nb_total * block_words * WORD_SIZE;
+    const size_t last_words = sz / WORD_SIZE;
+    absorb_words(state, last_words, &reader);
+    sz %= WORD_SIZE;
+    const uint8_t* const tail = reader.data;
+    uint64_t last_word = (uint64_t)0x01 << (sz * 8);
+    for (size_t i = 0; i < sz; ++i)
+        last_word |= (uint64_t)tail[i] << (i * 8);
+    state[last_words] ^= last_word;
+    state[block_words - 1] ^= 0x8000000000000000;
+    keccakf1600_best(state);
+    for (size_t i = 0; i < 4; ++i)
+        hash.word64s[i] = to_le64(state[i]);
+    return hash;
+}
+
 /// The size of a full trie branch: a 3-byte list header, 16 slots of 0xa0 and a 32-byte hash, and
 /// the empty value 0x80. Four blocks: three of 136 bytes and a last one of 124.
 #define FULL_BRANCH_SIZE 532
@@ -1098,6 +1319,16 @@ union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size_t blocks,
 typedef uint32_t __attribute__((may_alias)) branch_word32;
 #else
 typedef uint32_t branch_word32;
+#endif
+
+#if defined(__riscv) && __riscv_xlen == 32
+#if defined(ZISK)
+/// 64-bit lanes for whole-block XORs.
+#if __has_attribute(may_alias)
+typedef uint64_t __attribute__((may_alias)) branch_word64;
+#else
+typedef uint64_t branch_word64;
+#endif
 #endif
 
 /// The new hash of dirty slot @p j as 8 aligned words: the encoder's child_ptr[j] ? child_ptr[j] :
@@ -1172,10 +1403,114 @@ static inline ALWAYS_INLINE void full_branch_slot_delta(branch_word32* s, const 
         full_branch_delta(s, n, full_branch_new_hash(hashes, ptrs, j, tmp), j, k, t_lo, t_hi);
     }
 }
+#else
+/// 64-bit lanes for whole-block XORs and for the slot deltas.
+#if __has_attribute(may_alias)
+typedef uint64_t __attribute__((may_alias)) branch_word64;
+#else
+typedef uint64_t branch_word64;
+#endif
+
+/// Witness refs are any-aligned: copy to tmp.
+static inline ALWAYS_INLINE const branch_word64* full_branch_new_hash(
+    const uint8_t* hashes, const uint8_t* const* ptrs, unsigned j, uint64_t tmp[4])
+{
+    if (ptrs[j] != NULL)
+    {
+        __builtin_memcpy(tmp, ptrs[j], 32);
+        return tmp;
+    }
+    return (const branch_word64*)(hashes + 32 * j);
+}
+
+/// Hash bytes [t0, t0+8); zero past 32.
+static inline ALWAYS_INLINE uint64_t full_branch_hash_lane(const branch_word64* h, unsigned t0)
+{
+    const unsigned q = t0 >> 3;
+    const unsigned sh = 8 * (t0 & 7u);
+    if (sh == 0)
+        return h[q];
+    if (q == 3)
+        return h[3] >> sh;
+    return (h[q] >> sh) | (h[q + 1] << (64 - sh));
+}
+
+/// Lane mask for bytes [lo, hi).
+static inline ALWAYS_INLINE uint64_t full_branch_lane_mask(unsigned lo, unsigned hi)
+{
+    return (~UINT64_C(0) << (8 * lo)) & (~UINT64_C(0) >> (8 * (8 - hi)));
+}
+
+/// Phase mod 8: first and last lanes partial.
+static inline ALWAYS_INLINE void full_branch_put0(branch_word64* s, const branch_word64* h, unsigned j)
+{
+    const unsigned r = 4 + 33 * j;  // The slot's first hash byte, in block 0.
+#pragma GCC unroll 5
+    for (unsigned i = r >> 3; i <= ((r + 31) >> 3); ++i)
+    {
+        const unsigned b0 = r > 8 * i ? r - 8 * i : 0u;
+        const unsigned b1 = r + 32 < 8 * i + 8 ? r + 32 - 8 * i : 8u;
+        const unsigned t0 = 8 * i > r ? 8 * i - r : 0u;
+        const uint64_t v = full_branch_hash_lane(h, t0) << (8 * b0);
+        const uint64_t m = full_branch_lane_mask(b0, b1);
+        s[i] = (s[i] & ~m) | (v & m);
+    }
+}
+
+/// XOR old^new into block k's lanes; slots 8 and 12 straddle.
+static inline ALWAYS_INLINE void full_branch_delta(branch_word64* s, const branch_word64* n,
+    const branch_word64* h, unsigned j, unsigned k)
+{
+    const int r = (int)(4 + 33 * j) - 136 * (int)k;  // Slot's first hash byte, in the block.
+    const unsigned lo = r > 0 ? (unsigned)r : 0u;
+    const unsigned hi = (unsigned)(r + 32) < 136u ? (unsigned)(r + 32) : 136u;
+    const branch_word64* const d = n + 17 * k;
+#pragma GCC unroll 5
+    for (unsigned i = lo >> 3; i <= ((hi - 1) >> 3); ++i)
+    {
+        const unsigned b0 = lo > 8 * i ? lo - 8 * i : 0u;
+        const unsigned b1 = hi < 8 * i + 8 ? hi - 8 * i : 8u;
+        const int t = 8 * (int)i - r;  // The lane's first byte as a hash byte, negative at the head.
+        const unsigned t0 = t > 0 ? (unsigned)t : 0u;
+        const uint64_t v = full_branch_hash_lane(h, t0) << (8 * b0);
+        s[i] ^= (d[i] ^ v) & full_branch_lane_mask(b0, b1);
+    }
+}
+
+/// full_branch_delta() of slot j if dirty.
+static inline ALWAYS_INLINE void full_branch_slot_delta(branch_word64* s, const branch_word64* n,
+    uint32_t dirty, const uint8_t* hashes, const uint8_t* const* ptrs, unsigned j, unsigned k)
+{
+    if (dirty & (1u << j))
+    {
+        uint64_t tmp[4];
+        full_branch_delta(s, n, full_branch_new_hash(hashes, ptrs, j, tmp), j, k);
+    }
+}
+#endif
 
 /// XORs block @p k (1 to 3) of the node into the state; the last block with its padding.
 static inline ALWAYS_INLINE void full_branch_absorb(branch_word32* s, const branch_word32* n, unsigned k)
 {
+#if defined(ZISK)
+    // Node is 8-aligned (hashes_from_witness()).
+    branch_word64* const s64 = (branch_word64*)s;
+    const branch_word64* const d64 = (const branch_word64*)(n + 34 * k);
+    if (k < 3)
+    {
+#pragma GCC unroll 17
+        for (unsigned i = 0; i < 17; ++i)
+            s64[i] ^= d64[i];
+        return;
+    }
+    // Last block: 124 bytes, pad, bit flip.
+#pragma GCC unroll 15
+    for (unsigned i = 0; i < 15; ++i)
+        s64[i] ^= d64[i];
+    // Mask high half; 8-B ops beat lw/sw.
+    s64[15] ^= (d64[15] & 0xffffffffu) ^ UINT64_C(0x100000000);
+    s64[16] ^= UINT64_C(0x8000000000000000);
+#else
     const branch_word32* const d = n + 34 * k;
     if (k < 3)
     {
@@ -1190,6 +1525,7 @@ static inline ALWAYS_INLINE void full_branch_absorb(branch_word32* s, const bran
         s[i] ^= d[i];
     s[31] ^= 0x01;
     s[33] ^= 0x80000000;
+#endif
 }
 
 #if defined(AIRBENDER)
@@ -1211,6 +1547,9 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
 {
     union ethash_hash256 hash;
     const branch_word32* const n = (const branch_word32*)node;
+#if !defined(__riscv) || __riscv_xlen != 32
+    const branch_word64* const n64 = (const branch_word64*)node;
+#endif
 #if defined(AIRBENDER)
     // From the start, the state is buf[], as in keccak(); resumed, the slot is permuted in place.
     uint64_t* const state = blocks != 0 ? slot : buf;
@@ -1219,7 +1558,12 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
     uint64_t* const state = blocks != 0 ? slot : local;
 #endif
     branch_word32* const s = (branch_word32*)state;
+#if defined(__riscv) && __riscv_xlen == 32
     uint32_t tmp[8];
+#else
+    branch_word64* const s64 = (branch_word64*)state;
+    uint64_t tmp[4];
+#endif
 
     // Each block's deltas are tested for as a group first: most updates change one or two slots.
     // Each group opens with an empty asm statement: without them GCC schedules the copy and the
@@ -1229,6 +1573,10 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
     case 0:
     {
         // The state starts at zero, so block 0 is a copy, and its dirty slots are written over it.
+#if defined(ZISK)
+        zisk_dma(state, node, 136);
+        __builtin_memset(s + 34, 0, 64);
+#else
         unsigned i;
 #pragma GCC unroll 34
         for (i = 0; i < 34; ++i)
@@ -1236,17 +1584,34 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
 #pragma GCC unroll 16
         for (; i < 2 * 25; ++i)
             s[i] = 0;
+#endif
         if (dirty & 0x000fu)
         {
             FULL_BRANCH_BARRIER();
             if (dirty & 0x0001u)
+#if defined(__riscv) && __riscv_xlen == 32
                 full_branch_put0(s, full_branch_new_hash(hashes, ptrs, 0, tmp), 0);
+#else
+                full_branch_put0(s64, full_branch_new_hash(hashes, ptrs, 0, tmp), 0);
+#endif
             if (dirty & 0x0002u)
+#if defined(__riscv) && __riscv_xlen == 32
                 full_branch_put0(s, full_branch_new_hash(hashes, ptrs, 1, tmp), 1);
+#else
+                full_branch_put0(s64, full_branch_new_hash(hashes, ptrs, 1, tmp), 1);
+#endif
             if (dirty & 0x0004u)
+#if defined(__riscv) && __riscv_xlen == 32
                 full_branch_put0(s, full_branch_new_hash(hashes, ptrs, 2, tmp), 2);
+#else
+                full_branch_put0(s64, full_branch_new_hash(hashes, ptrs, 2, tmp), 2);
+#endif
             if (dirty & 0x0008u)
+#if defined(__riscv) && __riscv_xlen == 32
                 full_branch_put0(s, full_branch_new_hash(hashes, ptrs, 3, tmp), 3);
+#else
+                full_branch_put0(s64, full_branch_new_hash(hashes, ptrs, 3, tmp), 3);
+#endif
         }
         FULL_BRANCH_PERMUTE(state);
     }
@@ -1256,11 +1621,19 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
         if (dirty & 0x01f0u)
         {
             FULL_BRANCH_BARRIER();
+#if defined(__riscv) && __riscv_xlen == 32
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 4, 1, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 5, 1, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 6, 1, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 7, 1, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 8, 1, 0, 1);
+#else
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 4, 1);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 5, 1);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 6, 1);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 7, 1);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 8, 1);
+#endif
         }
         FULL_BRANCH_PERMUTE(state);
         /* fallthrough */
@@ -1269,11 +1642,19 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
         if (dirty & 0x1f00u)
         {
             FULL_BRANCH_BARRIER();
+#if defined(__riscv) && __riscv_xlen == 32
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 8, 2, 1, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 9, 2, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 10, 2, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 11, 2, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 12, 2, 0, 2);
+#else
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 8, 2);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 9, 2);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 10, 2);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 11, 2);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 12, 2);
+#endif
         }
         FULL_BRANCH_PERMUTE(state);
         /* fallthrough */
@@ -1282,10 +1663,17 @@ NO_INLINE union ethash_hash256 ethash_keccak256_full_branch(uint64_t* slot, size
         if (dirty & 0xf000u)
         {
             FULL_BRANCH_BARRIER();
+#if defined(__riscv) && __riscv_xlen == 32
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 12, 3, 2, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 13, 3, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 14, 3, 0, 8);
             full_branch_slot_delta(s, n, dirty, hashes, ptrs, 15, 3, 0, 8);
+#else
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 12, 3);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 13, 3);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 14, 3);
+            full_branch_slot_delta(s64, n64, dirty, hashes, ptrs, 15, 3);
+#endif
         }
         FULL_BRANCH_PERMUTE(state);
     }

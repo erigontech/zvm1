@@ -33,6 +33,29 @@
 #define EVMONE_RV32_DISPATCH 0
 #endif
 
+#if defined(ZISK) && !EVMONE_RV32_DISPATCH && EVMONE_JUMP_SKIPS_JUMPDEST
+/// The rv64 PUSH1+successor fusion: 64-bit limbs, no byte-map coupling, plain gas checks.
+#define EVMONE_ZISK_PUSH1_FUSION 1
+#else
+#define EVMONE_ZISK_PUSH1_FUSION 0
+#endif
+
+#if defined(ZISK) && !defined(EVMONE_DEFER_OOG)
+// ZisK: OOG branch moved to checkpoints.
+#define EVMONE_DEFER_OOG 1
+#endif
+
+#if EVMONE_ZISK_PUSH1_FUSION
+/// Separate switches: measure fusions apart.
+#define EVMONE_ZISK_SWAP_FUSION 1
+#define EVMONE_ZISK_SELECTOR_FUSION 1
+#define EVMONE_ZISK_MASK_FUSION 1
+#else
+#define EVMONE_ZISK_SWAP_FUSION 0
+#define EVMONE_ZISK_SELECTOR_FUSION 0
+#define EVMONE_ZISK_MASK_FUSION 0
+#endif
+
 namespace evmone::baseline
 {
 namespace
@@ -42,13 +65,13 @@ namespace
 /// unconditional. JUMPI cannot know until the condition is popped, so it charges nothing here --
 /// a const cost of zero compiles the check below away, leaving one check on either path.
 template <Opcode Op>
-inline constexpr int16_t DISPATCH_GAS_COST = instr::gas_costs[EVMC_FRONTIER][Op];
+inline constexpr instr::GasCost DISPATCH_GAS_COST = instr::gas_costs[EVMC_FRONTIER][Op];
 #if EVMONE_JUMP_SKIPS_JUMPDEST
 template <>
-inline constexpr int16_t DISPATCH_GAS_COST<OP_JUMP> =
+inline constexpr instr::GasCost DISPATCH_GAS_COST<OP_JUMP> =
     instr::gas_costs[EVMC_FRONTIER][OP_JUMP] + instr::core::JUMPDEST_GAS;
 template <>
-inline constexpr int16_t DISPATCH_GAS_COST<OP_JUMPI> = 0;
+inline constexpr instr::GasCost DISPATCH_GAS_COST<OP_JUMPI> = 0;
 
 static_assert(instr::has_const_gas_cost(OP_JUMP) && instr::has_const_gas_cost(OP_JUMPI),
     "the jump instructions must charge a compile-time constant gas cost");
@@ -89,6 +112,42 @@ static_assert(instr::has_const_gas_cost(OP_JUMP) && instr::has_const_gas_cost(OP
     return floor;
 }
 
+#if EVMONE_DEFER_OOG
+// Halts, jumps, host calls: never on debt.
+template <Opcode Op>
+inline constexpr bool kDeferredCheckpoint = Op == Opcode::OP_STOP || Op == Opcode::OP_RETURN ||
+    Op == Opcode::OP_REVERT || Op == Opcode::OP_SELFDESTRUCT || Op == Opcode::OP_INVALID ||
+    Op == Opcode::OP_JUMP || Op == Opcode::OP_JUMPI || Op == Opcode::OP_GAS ||
+    Op == Opcode::OP_SSTORE || Op == Opcode::OP_TSTORE || Op == Opcode::OP_LOG0 ||
+    Op == Opcode::OP_LOG1 || Op == Opcode::OP_LOG2 || Op == Opcode::OP_LOG3 ||
+    Op == Opcode::OP_LOG4 || Op == Opcode::OP_CALL || Op == Opcode::OP_CALLCODE ||
+    Op == Opcode::OP_DELEGATECALL || Op == Opcode::OP_STATICCALL || Op == Opcode::OP_CREATE ||
+    Op == Opcode::OP_CREATE2 || Op == Opcode::OP_SLOAD || Op == Opcode::OP_TLOAD ||
+    Op == Opcode::OP_BALANCE || Op == Opcode::OP_SELFBALANCE || Op == Opcode::OP_EXTCODESIZE ||
+    Op == Opcode::OP_EXTCODECOPY || Op == Opcode::OP_EXTCODEHASH || Op == Opcode::OP_BLOCKHASH ||
+    Op == Opcode::OP_BLOBHASH || Op == Opcode::OP_ORIGIN || Op == Opcode::OP_GASPRICE ||
+    Op == Opcode::OP_CHAINID || Op == Opcode::OP_COINBASE || Op == Opcode::OP_TIMESTAMP ||
+    Op == Opcode::OP_NUMBER || Op == Opcode::OP_PREVRANDAO || Op == Opcode::OP_GASLIMIT ||
+    Op == Opcode::OP_BASEFEE || Op == Opcode::OP_BLOBBASEFEE || Op == Opcode::OP_SLOTNUM;
+#endif
+#if EVMONE_DEFER_OOG
+inline constexpr bool kZiskDeferOOG = true;
+#else
+inline constexpr bool kZiskDeferOOG = false;
+#endif
+
+/// Cold fault in debt: the op before it halted OOG natively.
+template <bool DeferOOG>
+inline evmc_status_code debt_oog(int64_t gas_left, evmc_status_code status) noexcept
+{
+    if constexpr (DeferOOG)
+    {
+        if (gas_left < 0) [[unlikely]]
+            return EVMC_OUT_OF_GAS;
+    }
+    return status;
+}
+
 /// @param [in,out] gas_left      Gas left.
 /// @param          stack_top     Pointer to the stack top item.
 /// @param          stack_bottom  Pointer to the stack bottom.
@@ -97,7 +156,7 @@ static_assert(instr::has_const_gas_cost(OP_JUMP) && instr::has_const_gas_cost(OP
 /// @param          bottom2       stack_bottom + 2.
 /// @return  Status code with information which check has failed
 ///          or EVMC_SUCCESS if everything is fine.
-template <Opcode Op>
+template <Opcode Op, bool DeferOOG = false>
 inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t& gas_left,
     const uint256* stack_top, const uint256* stack_bottom, const uint256* bottom1,
     const uint256* bottom2, const uint256* stack_limit) noexcept
@@ -121,7 +180,7 @@ inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t&
         if constexpr (instr::traits[Op].since != EVMC_FRONTIER)
         {
             if (INTX_UNLIKELY(gas_cost < 0))
-                return EVMC_UNDEFINED_INSTRUCTION;
+                return debt_oog<DeferOOG>(gas_left, EVMC_UNDEFINED_INSTRUCTION);
         }
     }
 
@@ -132,7 +191,7 @@ inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t&
         static_assert(instr::traits[Op].stack_height_change == 1,
             "unexpected instruction with multiple results");
         if (INTX_UNLIKELY(stack_top == stack_limit))
-            return EVMC_STACK_OVERFLOW;
+            return debt_oog<DeferOOG>(gas_left, EVMC_STACK_OVERFLOW);
     }
     if constexpr (instr::traits[Op].stack_height_required > 0)
     {
@@ -146,7 +205,7 @@ inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t&
         else
             floor = stack_bottom + min_offset;
         if (INTX_UNLIKELY(stack_top <= floor))
-            return EVMC_STACK_UNDERFLOW;
+            return debt_oog<DeferOOG>(gas_left, EVMC_STACK_UNDERFLOW);
     }
 
     if constexpr (!instr::has_const_gas_cost(Op) || DISPATCH_GAS_COST<Op> > 0)
@@ -155,7 +214,9 @@ inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t&
         if (INTX_UNLIKELY(!deduct_gas(gas_left, static_cast<uint32_t>(gas_cost))))
             return EVMC_OUT_OF_GAS;
 #else
-        if (INTX_UNLIKELY((gas_left -= gas_cost) < 0))
+        if constexpr (DeferOOG && instr::has_const_gas_cost(Op))
+            gas_left -= gas_cost;  // Tested at a checkpoint instead.
+        else if (INTX_UNLIKELY((gas_left -= gas_cost) < 0))
             return EVMC_OUT_OF_GAS;
 #endif
     }
@@ -194,6 +255,31 @@ struct JumpBase
     const auto target = jb.code1 + dst;
     // A code position is never null. GCC cannot see that through the hidden code1 and would
     // test every jump's result against the failure return.
+    if (target == nullptr)
+        __builtin_unreachable();
+    return target;
+}
+#elif defined(ZISK)
+/// The jump probe's analysis reads, in registers.
+struct JumpBase
+{
+    BitsetSpan map;
+    uint64_t size;
+    code_iterator code1;
+};
+
+[[gnu::always_inline]] inline JumpBase jump_base(
+    const uint8_t*, const ExecutionState& state) noexcept
+{
+    const auto& a = *state.analysis.baseline;
+    return {a.jumpdest_map(), a.code().size(), a.code().data() + 1};
+}
+
+/// The position after the landing JUMPDEST at dst.
+[[gnu::always_inline]] inline code_iterator landing(const JumpBase& jb, uint64_t dst) noexcept
+{
+    const auto target = jb.code1 + dst;
+    // Never null; lets GCC drop checks.
     if (target == nullptr)
         __builtin_unreachable();
     return target;
@@ -1038,11 +1124,33 @@ template <Opcode Op>
 #endif
 
 #if EVMONE_JUMP_SKIPS_JUMPDEST
+/// check_jumpdest() on the register copy.
+[[gnu::always_inline]] inline bool jump_dest_ok(
+    const CodeAnalysis& analysis, JumpBase jb, uint64_t dst) noexcept
+{
+#if defined(ZISK)
+    return analysis.check_jumpdest_in(jb.map, jb.size, dst);
+#else
+    return analysis.check_jumpdest(dst);
+#endif
+}
+
+/// Past the landing JUMPDEST.
+[[gnu::always_inline]] inline code_iterator jump_landing(
+    JumpBase jb, const CodeAnalysis& analysis, uint64_t dst) noexcept
+{
+#if defined(ZISK)
+    return landing(jb, dst);
+#else
+    return analysis.code().data() + dst + 1;
+#endif
+}
+
 /// The taken jump of a fused sequence to the PUSH2 immediate at imm, its gas paid: resumes after
 /// the JUMPDEST at the destination, as jump_impl() does, or fails on a bad destination. Returns
 /// true, the fused sequence handled.
 [[gnu::always_inline]] inline bool jump_to(
-    const uint8_t* imm, Position& pos, ExecutionState& state) noexcept
+    const uint8_t* imm, Position& pos, ExecutionState& state, JumpBase jb) noexcept
 {
     // Two byte loads, a shift and an or: without the barrier GCC takes the two bytes for a
     // big-endian halfword and expands its byte swap, 9 instructions without Zbb.
@@ -1050,13 +1158,13 @@ template <Opcode Op>
     asm("" : "+r"(dst));
     dst = dst << 8 | imm[1];
     const auto& analysis = *state.analysis.baseline;
-    if (INTX_UNLIKELY(!analysis.check_jumpdest(dst)))
+    if (INTX_UNLIKELY(!jump_dest_ok(analysis, jb, dst)))
     {
         state.status = EVMC_BAD_JUMP_DESTINATION;
         pos.code_it = nullptr;
         return true;
     }
-    pos.code_it = analysis.code().data() + dst + 1;
+    pos.code_it = jump_landing(jb, analysis, dst);
     return true;
 }
 
@@ -1069,7 +1177,8 @@ template <Opcode Op>
 /// gas or JUMPI's underflow fails first depending on the gas left. The rv32 dispatch has its own
 /// form, fused_push2_jump() above.
 [[gnu::always_inline]] inline bool fused_push2_jump(const uint256* stack_bottom,
-    const uint256* stack_limit, Position& pos, int64_t& gas, ExecutionState& state) noexcept
+    const uint256* stack_limit, Position& pos, int64_t& gas, ExecutionState& state,
+    JumpBase jb) noexcept
 {
     static constexpr auto PUSH2_GAS = instr::gas_costs[EVMC_FRONTIER][OP_PUSH2];
     static constexpr auto JUMP_GAS = instr::gas_costs[EVMC_FRONTIER][OP_JUMP];
@@ -1088,13 +1197,17 @@ template <Opcode Op>
     const auto k = unsigned{c[3]} - OP_JUMP;
     if (k > 1)
         return false;
+#if EVMONE_DEFER_OOG
+    if (INTX_UNLIKELY(gas < 0))
+        return fail(EVMC_OUT_OF_GAS);
+#endif
     if (INTX_UNLIKELY(pos.stack_end == stack_limit))
         return fail(EVMC_STACK_OVERFLOW);
     if (k == 0)
     {
         if (INTX_UNLIKELY((gas -= PUSH2_GAS + JUMP_GAS + instr::core::JUMPDEST_GAS) < 0))
             return fail(EVMC_OUT_OF_GAS);
-        return jump_to(c + 1, pos, state);
+        return jump_to(c + 1, pos, state, jb);
     }
     if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
         return false;
@@ -1105,7 +1218,7 @@ template <Opcode Op>
     {
         if (INTX_UNLIKELY((gas -= PUSH2_GAS + JUMPI_GAS + instr::core::JUMPDEST_GAS) < 0))
             return fail(EVMC_OUT_OF_GAS);
-        return jump_to(c + 1, pos, state);
+        return jump_to(c + 1, pos, state, jb);
     }
     if (INTX_UNLIKELY((gas -= PUSH2_GAS + JUMPI_GAS) < 0))
         return fail(EVMC_OUT_OF_GAS);
@@ -1124,7 +1237,7 @@ template <Opcode Op>
 template <Opcode Op>
 [[gnu::always_inline]] inline bool fused_cmp_push2_jumpi(const uint256* stack_bottom,
     const uint256* bottom1, const uint256* stack_limit, Position& pos, int64_t& gas,
-    ExecutionState& state) noexcept
+    ExecutionState& state, JumpBase jb) noexcept
 {
     static_assert(Op == OP_ISZERO || Op == OP_EQ || Op == OP_LT || Op == OP_GT || Op == OP_SLT ||
                   Op == OP_SGT);
@@ -1141,6 +1254,10 @@ template <Opcode Op>
         pos.code_it = nullptr;
         return true;
     };
+#if EVMONE_DEFER_OOG
+    if (INTX_UNLIKELY(gas < 0))
+        return fail(EVMC_OUT_OF_GAS);
+#endif
     if (INTX_UNLIKELY(pos.stack_end <= (required == 2 ? bottom1 : stack_bottom)))
         return fail(EVMC_STACK_UNDERFLOW);
     if constexpr (Op == OP_ISZERO)
@@ -1152,12 +1269,20 @@ template <Opcode Op>
     const auto& a = pos.stack_end[-1];
     bool taken;
     if constexpr (Op == OP_ISZERO)
+#if defined(ZISK)
+        taken = instr::core::is_zero_fast(a);
+#else
         taken = a == 0;
+#endif
     else
     {
         const auto& b = pos.stack_end[-2];
         if constexpr (Op == OP_EQ)
+#if defined(ZISK)
+            taken = instr::core::eq_fast(a, b);
+#else
             taken = a == b;
+#endif
         else if constexpr (Op == OP_LT)
             taken = a < b;
         else if constexpr (Op == OP_GT)
@@ -1177,7 +1302,7 @@ template <Opcode Op>
     }
     if (INTX_UNLIKELY((gas -= GAS + instr::core::JUMPDEST_GAS) < 0))
         return fail(EVMC_OUT_OF_GAS);
-    return jump_to(c + 2, pos, state);
+    return jump_to(c + 2, pos, state, jb);
 }
 #endif
 
@@ -1187,7 +1312,7 @@ template <Opcode Op>
 /// with the checks of fused_cmp_push2_jumpi(): the comparison pops one, so nothing can overflow.
 template <Opcode Op>
 [[gnu::always_inline]] inline bool fused_cmp_iszero_push2_jumpi(const uint256* bottom1,
-    Position& pos, int64_t& gas, ExecutionState& state) noexcept
+    Position& pos, int64_t& gas, ExecutionState& state, JumpBase jb) noexcept
 {
     static_assert(Op == OP_LT || Op == OP_GT || Op == OP_SLT || Op == OP_SGT);
     static constexpr auto GAS = 3 + 3 + instr::gas_costs[EVMC_FRONTIER][OP_PUSH2] +
@@ -1203,6 +1328,10 @@ template <Opcode Op>
         pos.code_it = nullptr;
         return true;
     };
+#if EVMONE_DEFER_OOG
+    if (INTX_UNLIKELY(gas < 0))
+        return fail(EVMC_OUT_OF_GAS);
+#endif
     if (INTX_UNLIKELY(pos.stack_end <= bottom1))
         return fail(EVMC_STACK_UNDERFLOW);
     const auto& a = pos.stack_end[-1];
@@ -1227,7 +1356,58 @@ template <Opcode Op>
     }
     if (INTX_UNLIKELY((gas -= GAS + instr::core::JUMPDEST_GAS) < 0))
         return fail(EVMC_OUT_OF_GAS);
-    return jump_to(c + 3, pos, state);
+    return jump_to(c + 3, pos, state, jb);
+}
+#endif
+
+#if EVMONE_ZISK_SELECTOR_FUSION
+/// Solidity dispatcher arm, one step.
+[[gnu::always_inline]] inline bool fused_selector_arm(const uint256* stack_bottom,
+    const uint256* stack_limit, Position& pos, int64_t& gas, ExecutionState& state,
+    JumpBase jb) noexcept
+{
+    static constexpr auto PUSH4_GAS = instr::gas_costs[EVMC_FRONTIER][OP_PUSH4];
+    static constexpr auto EQ_GAS = instr::gas_costs[EVMC_FRONTIER][OP_EQ];
+    static constexpr auto PUSH2_GAS = instr::gas_costs[EVMC_FRONTIER][OP_PUSH2];
+    static constexpr auto JUMPI_GAS = instr::gas_costs[EVMC_FRONTIER][OP_JUMPI];
+    static_assert(instr::has_const_gas_cost(OP_PUSH4) && instr::has_const_gas_cost(OP_EQ) &&
+                  instr::has_const_gas_cost(OP_PUSH2) && instr::has_const_gas_cost(OP_JUMPI) &&
+                  instr::has_const_gas_cost(OP_JUMPDEST));
+    static constexpr int64_t GAS =
+        PUSH4_GAS + EQ_GAS + PUSH2_GAS + JUMPI_GAS + instr::core::JUMPDEST_GAS;
+
+    const auto* const c = pos.code_it;
+    if (c[5] != OP_EQ || c[6] != OP_PUSH2 || c[9] != OP_JUMPI) [[likely]]
+        return false;
+    const auto fail = [&](evmc_status_code status) noexcept {
+        state.status = status;
+        pos.code_it = nullptr;
+        return true;
+    };
+    if (INTX_UNLIKELY(gas < GAS))
+        return false;
+    gas -= GAS;
+    if (INTX_UNLIKELY(pos.stack_end == stack_limit))
+        return fail(EVMC_STACK_OVERFLOW);
+    if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+        return fail(EVMC_STACK_UNDERFLOW);
+    // Barriers stop bytes folding into a word.
+    uint32_t sel = c[1];
+    asm("" : "+r"(sel));
+    sel = sel << 8 | c[2];
+    asm("" : "+r"(sel));
+    sel = sel << 8 | c[3];
+    asm("" : "+r"(sel));
+    sel = sel << 8 | c[4];
+    const uint64_t* const w = reinterpret_cast<const uint64_t*>(pos.stack_end - 1);
+    pos.stack_end -= 1;  // Three pushed, four popped.
+    if (((w[0] ^ sel) | w[1] | w[2] | w[3]) != 0)
+    {
+        gas += instr::core::JUMPDEST_GAS;  // Not taken: the landing was not paid for.
+        pos.code_it += 10;
+        return true;
+    }
+    return jump_to(c + 7, pos, state, jb);
 }
 #endif
 
@@ -1241,7 +1421,7 @@ template <Opcode Op, bool TracingEnabled>
     // Not with a tracer attached: it is to see each instruction.
     if constexpr (Op == OP_PUSH2 && !TracingEnabled)
     {
-        if (fused_push2_jump(stack_bottom, stack_limit, pos, gas, state))
+        if (fused_push2_jump(stack_bottom, stack_limit, pos, gas, state, jb))
             return pos;
     }
     else if constexpr ((Op == OP_ISZERO || Op == OP_EQ || Op == OP_LT || Op == OP_GT ||
@@ -1251,12 +1431,82 @@ template <Opcode Op, bool TracingEnabled>
         if constexpr (Op != OP_ISZERO && Op != OP_EQ)
         {
             // ISZERO first: it follows each of them more often than PUSH2 does.
-            if (fused_cmp_iszero_push2_jumpi<Op>(bottom1, pos, gas, state))
+            if (fused_cmp_iszero_push2_jumpi<Op>(bottom1, pos, gas, state, jb))
                 return pos;
         }
-        if (fused_cmp_push2_jumpi<Op>(stack_bottom, bottom1, stack_limit, pos, gas, state))
+        if (fused_cmp_push2_jumpi<Op>(stack_bottom, bottom1, stack_limit, pos, gas, state, jb))
             return pos;
     }
+#if EVMONE_ZISK_SELECTOR_FUSION
+    else if constexpr (Op == OP_PUSH4 && !TracingEnabled)
+    {
+        // One byte first: most PUSH4s mask.
+        if (pos.code_it[5] == OP_EQ) [[unlikely]]
+            if (fused_selector_arm(stack_bottom, stack_limit, pos, gas, state, jb))
+                return pos;
+    }
+#endif
+#if defined(ZISK)
+    else if constexpr ((Op == OP_JUMP || Op == OP_JUMPI) && !TracingEnabled)
+    {
+        // Bare jumps: no analysis loads.
+        static constexpr auto JUMPI_GAS = instr::gas_costs[EVMC_FRONTIER][OP_JUMPI];
+        if constexpr (Op == OP_JUMP)
+        {
+            if (INTX_UNLIKELY(pos.stack_end <= stack_bottom))
+            {
+                state.status = debt_oog<kZiskDeferOOG>(gas, EVMC_STACK_UNDERFLOW);
+                return {nullptr, pos.stack_end};
+            }
+            gas -= instr::gas_costs[EVMC_FRONTIER][OP_JUMP] + instr::core::JUMPDEST_GAS;
+            if (INTX_UNLIKELY(gas < 0))
+            {
+                state.status = EVMC_OUT_OF_GAS;
+                return {nullptr, pos.stack_end};
+            }
+        }
+        else
+        {
+            if (INTX_UNLIKELY(pos.stack_end <= bottom1))
+            {
+                state.status = debt_oog<kZiskDeferOOG>(gas, EVMC_STACK_UNDERFLOW);
+                return {nullptr, pos.stack_end};
+            }
+            if (INTX_UNLIKELY(gas < 0))
+            {
+                state.status = EVMC_OUT_OF_GAS;
+                return {nullptr, pos.stack_end};
+            }
+            if (!pos.stack_end[-2])  // Not taken: pays 10, steps over.
+            {
+                if (INTX_UNLIKELY((gas -= JUMPI_GAS) < 0))
+                {
+                    state.status = EVMC_OUT_OF_GAS;
+                    return {nullptr, pos.stack_end - 2};
+                }
+                return {pos.code_it + 1, pos.stack_end - 2};
+            }
+            if (INTX_UNLIKELY((gas -= JUMPI_GAS + instr::core::JUMPDEST_GAS) < 0))
+            {
+                state.status = EVMC_OUT_OF_GAS;
+                return {nullptr, pos.stack_end - 2};
+            }
+        }
+        const auto& analysis = *state.analysis.baseline;
+        const auto& dst = pos.stack_end[-1];
+        const uint64_t offset = dst[0];
+        if (INTX_UNLIKELY((dst[1] | dst[2] | dst[3]) != 0 ||
+                          !jump_dest_ok(analysis, jb, offset)))
+        {
+            state.status = EVMC_BAD_JUMP_DESTINATION;
+            return {nullptr, pos.stack_end};
+        }
+        if constexpr (Op == OP_JUMP)
+            return {jump_landing(jb, analysis, offset), pos.stack_end - 1};
+        else
+            return {jump_landing(jb, analysis, offset), pos.stack_end - 2};
+    }
+#endif
 #endif
 #if EVMONE_RV32_DISPATCH
     if constexpr (Op == OP_PUSH2)
@@ -1317,7 +1567,12 @@ template <Opcode Op, bool TracingEnabled>
     }
 #endif
     // auto starting_gas = gas;
-    const auto status = check_requirements<Op>(
+#if EVMONE_DEFER_OOG
+    static constexpr bool kDeferOOG = !TracingEnabled;
+#else
+    static constexpr bool kDeferOOG = false;
+#endif
+    const auto status = check_requirements<Op, kDeferOOG>(
         cost_table, gas, pos.stack_end, stack_bottom, bottom1, bottom2, stack_limit);
     if (status != EVMC_SUCCESS)
     {
@@ -1346,6 +1601,16 @@ template <Opcode Op, bool TracingEnabled>
         state.status = status;
         return {nullptr, pos.stack_end};
     }
+#if EVMONE_DEFER_OOG
+    if constexpr (kDeferOOG && kDeferredCheckpoint<Op>)
+    {
+        if (INTX_UNLIKELY(gas < 0))
+        {
+            state.status = EVMC_OUT_OF_GAS;
+            return {nullptr, pos.stack_end};
+        }
+    }
+#endif
 #if EVMONE_RV32_DISPATCH
     if constexpr (Op == OP_SAR)
     {
@@ -1432,7 +1697,7 @@ int64_t dispatch(const CostTable& cost_table, ExecutionState& state, int64_t gas
 #undef ON_OPCODE
 
         default:
-            state.status = EVMC_UNDEFINED_INSTRUCTION;
+            state.status = debt_oog<!TracingEnabled && kZiskDeferOOG>(gas, EVMC_UNDEFINED_INSTRUCTION);
             return gas;
         }
 #if EVMONE_JUMP_SKIPS_JUMPDEST
@@ -1874,6 +2139,373 @@ template <Opcode Op>
 }
 #endif
 
+#if EVMONE_ZISK_PUSH1_FUSION
+/// PUSH1 and its successor on rv64: the rv32 fusion with 4 64-bit limbs and no byte-map coupling.
+
+/// The push itself: the immediate is the byte before the successor.
+[[gnu::always_inline]] inline void zpush1_commit(Position& pos) noexcept
+{
+    uint64_t* const w = reinterpret_cast<uint64_t*>(pos.stack_end);
+    w[0] = pos.code_it[-1];
+    w[1] = 0;
+    w[2] = 0;
+    w[3] = 0;
+    ++pos.stack_end;
+}
+
+/// The successors that run fused with PUSH1 through zpush1_then().
+constexpr bool zpush1_fuses(Opcode op) noexcept
+{
+    return op == OP_SHL || op == OP_SHR || op == OP_SAR || op == OP_MLOAD || op == OP_MSTORE ||
+           op == OP_ADD || op == OP_AND || op == OP_NOT || op == OP_SWAP1 || op == OP_SIGNEXTEND;
+}
+
+/// The fused PUSH1 + Op, entered after PUSH1's own checks with the push not yet made: the
+/// immediate is pos.code_it[-1] and pos.stack_end is still the slot it would take. On false the
+/// status is set. On true pos is at the next instruction.
+template <Opcode Op>
+[[gnu::always_inline]] inline bool zpush1_then(const CostTable& cost_table,
+    const uint256* stack_bottom, Position& pos, int64_t& gas, ExecutionState& state) noexcept
+{
+    const auto fail = [&](evmc_status_code status) noexcept {
+        state.status = status;
+        return false;
+    };
+    const uint64_t imm = pos.code_it[-1];
+    if constexpr (Op == OP_SHL || Op == OP_SHR || Op == OP_SAR)
+    {
+        // Petersburg instructions: check_requirements() tests the cost table first.
+        if (INTX_UNLIKELY(cost_table[Op] < 0))
+            return fail(EVMC_UNDEFINED_INSTRUCTION);
+        // Two operands: the pushed shift and the value under it, then 3 gas.
+        if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+            return fail(EVMC_STACK_UNDERFLOW);
+        if (INTX_UNLIKELY((gas -= 3) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        auto& x = pos.stack_end[-1];
+        if constexpr (Op == OP_SHL)
+            x <<= imm;
+        else if constexpr (Op == OP_SHR)
+            x >>= imm;
+        else
+        {
+            // instr::core::sar()'s logic with the shift known to be below 256.
+            const bool is_neg = static_cast<int64_t>(x[3]) < 0;
+            const auto sign_mask = is_neg ? ~uint256{} : uint256{};
+            x = (x >> imm) | (sign_mask << (256 - imm));
+        }
+        pos.code_it += 1;
+        return true;
+    }
+    else if constexpr (Op == OP_MLOAD || Op == OP_MSTORE)
+    {
+        if constexpr (Op == OP_MSTORE)  // The value under the pushed offset.
+        {
+            if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+                return fail(EVMC_STACK_UNDERFLOW);
+        }
+        if (INTX_UNLIKELY((gas -= 3) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        // The same helpers the unfused MLOAD/MSTORE use, so growth and gas match.
+        auto& memory = state.memory;
+        const uint256 off{imm};
+        size_t at = 0;
+        const bool mem_ok = (Op == OP_MSTORE) ? check_memory_for_mstore(gas, memory, off, at) :
+                                                check_memory32(gas, memory, off, at);
+        if (INTX_UNLIKELY(!mem_ok))
+            return fail(EVMC_OUT_OF_GAS);
+        if constexpr (Op == OP_MLOAD)
+        {
+            instr::core::load_be_word(*pos.stack_end, &memory[at]);  // Into the push's slot.
+            pos.stack_end += 1;
+        }
+        else
+        {
+            instr::core::store_be_word(&memory[at], pos.stack_end[-1]);
+            pos.stack_end -= 1;
+        }
+        pos.code_it += 1;
+        return true;
+    }
+    else if constexpr (Op == OP_ADD || Op == OP_AND || Op == OP_SWAP1)
+    {
+        // Two operands: the pushed one and x under it, then 3 gas.
+        if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+            return fail(EVMC_STACK_UNDERFLOW);
+        if (INTX_UNLIKELY((gas -= 3) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        uint64_t* const x = reinterpret_cast<uint64_t*>(pos.stack_end - 1);
+        if constexpr (Op == OP_ADD)
+        {
+            // The carry runs up through the limbs that wrap to 0, rarely past the first.
+            const uint64_t lo = x[0] + imm;
+            x[0] = lo;
+            if (INTX_UNLIKELY(lo < imm))
+            {
+                if (++x[1] == 0 && ++x[2] == 0)
+                    ++x[3];
+            }
+        }
+        else
+        {
+            // AND keeps only the immediate's bits of x[0]. SWAP1 moves x up into the push's slot
+            // and the immediate takes its place.
+            if constexpr (Op == OP_SWAP1)
+            {
+                *pos.stack_end = pos.stack_end[-1];
+                ++pos.stack_end;
+                x[0] = imm;
+            }
+            else
+                x[0] &= imm;
+            x[1] = 0;
+            x[2] = 0;
+            x[3] = 0;
+        }
+        pos.code_it += 1;
+        return true;
+    }
+    else if constexpr (Op == OP_NOT)
+    {
+        // The one operand is the pushed item: no underflow. 3 gas.
+        if (INTX_UNLIKELY((gas -= 3) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        uint64_t* const w = reinterpret_cast<uint64_t*>(pos.stack_end);
+        w[0] = ~imm;
+        w[1] = ~uint64_t{0};
+        w[2] = ~uint64_t{0};
+        w[3] = ~uint64_t{0};
+        pos.stack_end += 1;
+        pos.code_it += 1;
+        return true;
+    }
+    else if constexpr (Op == OP_SIGNEXTEND)
+    {
+        // A Frontier instruction of cost 5 in every revision: no undefined-instruction check.
+        // The value under the pushed byte must exist.
+        if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+            return fail(EVMC_STACK_UNDERFLOW);
+        if (INTX_UNLIKELY((gas -= 5) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        if (imm < 31)  // For 31 and above x is unchanged.
+        {
+            // instr::core::signextend()'s generic path with the byte index known small.
+            auto& x = pos.stack_end[-1];
+            const auto sign_word_index = static_cast<size_t>(imm / 8);
+            const auto sign_byte_index = imm % 8;
+            auto& sign_word = x[sign_word_index];
+            const auto sign_byte_offset = sign_byte_index * 8;
+            const auto sign_byte = sign_word >> sign_byte_offset;
+            const auto sext_byte = static_cast<uint64_t>(int64_t{static_cast<int8_t>(sign_byte)});
+            const auto sext = sext_byte << sign_byte_offset;
+            const auto sign_mask = ~uint64_t{0} << sign_byte_offset;
+            const auto value = sign_word & ~sign_mask;
+            sign_word = sext | value;
+            const auto sign_ex = static_cast<uint64_t>(static_cast<int64_t>(sext_byte) >> 8);
+            for (size_t i = 3; i > sign_word_index; --i)
+                x[i] = sign_ex;
+        }
+        pos.code_it += 1;
+        return true;
+    }
+    else
+    {
+        // An opcode in zpush1_fuses() without a branch here would neither push nor advance.
+        static_assert(!zpush1_fuses(Op));
+        return true;  // Not fused; dispatch_cgoto() does not call this for other opcodes.
+    }
+}
+
+#if EVMONE_ZISK_MASK_FUSION
+/// Address-mask idiom: (a << b) - x.
+[[gnu::always_inline]] inline bool zpush1_shl_sub(const uint256* stack_bottom,
+    const uint256* stack_limit, Position& pos, int64_t& gas, ExecutionState& state) noexcept
+{
+    static_assert(instr::has_const_gas_cost(OP_AND));
+    static_assert(instr::gas_costs[EVMC_FRONTIER][OP_PUSH1] == 3 &&
+                  instr::gas_costs[EVMC_FRONTIER][OP_SUB] == 3 &&
+                  instr::gas_costs[EVMC_ISTANBUL][OP_SHL] == 3);  // The hook's literal 3 + 3 + 3.
+    const auto fail = [&](evmc_status_code status) noexcept {
+        state.status = status;
+        return false;
+    };
+    // Reference order: push overflow, then SUB.
+    if (INTX_UNLIKELY(pos.stack_end + 1 == stack_limit))
+        return fail(EVMC_STACK_OVERFLOW);
+    if (INTX_UNLIKELY(pos.stack_end == stack_bottom))
+        return fail(EVMC_STACK_UNDERFLOW);
+    const uint64_t a = pos.code_it[-1];
+    const uint64_t b = pos.code_it[1];
+    if (pos.code_it[4] == OP_AND && a == 1 && b == 160)
+    {
+        // x == 1: AND only trims y.
+        uint64_t* const x = reinterpret_cast<uint64_t*>(pos.stack_end - 1);
+        if (((x[0] ^ 1) | x[1] | x[2] | x[3]) == 0)
+        {
+            if (INTX_UNLIKELY(pos.stack_end - 1 == stack_bottom))
+                return fail(EVMC_STACK_UNDERFLOW);
+            if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_AND]) < 0))
+                return fail(EVMC_OUT_OF_GAS);
+            uint64_t* const y = reinterpret_cast<uint64_t*>(pos.stack_end - 2);
+            y[2] &= 0xffffffff;
+            y[3] = 0;
+            pos.stack_end -= 1;
+            pos.code_it += 5;
+            return true;
+        }
+    }
+    // b < 256: two adjacent limbs suffice.
+    uint64_t* const k = reinterpret_cast<uint64_t*>(pos.stack_end);
+    k[0] = 0;
+    k[1] = 0;
+    k[2] = 0;
+    k[3] = 0;
+    const unsigned ws = static_cast<unsigned>(b >> 6);
+    const unsigned bs = static_cast<unsigned>(b & 63);
+    uint64_t* const kw = k + ws;
+    kw[0] = a << bs;
+    if (ws < 3)
+        kw[1] = (a >> 1) >> (63 - bs);
+    pos.stack_end[-1] = pos.stack_end[0] - pos.stack_end[-1];  // SUB: the constant less x.
+    pos.code_it += 4;
+    return true;
+}
+#endif
+#endif
+
+#if EVMONE_ZISK_SWAP_FUSION
+/// rv64 swap fusions, 4 64-bit limbs.
+
+/// Successors fused with SWAP1.
+constexpr bool zswap1_fuses(Opcode op) noexcept
+{
+    return op == OP_POP || op == OP_JUMP || op == OP_SWAP2 || op == OP_DUP2;
+}
+
+/// Successors fused with SWAP2.
+constexpr bool zswap2_fuses(Opcode op) noexcept
+{
+    return op == OP_POP || op == OP_SWAP1 || op == OP_ADD;
+}
+
+/// SWAP1 + Op, swap not yet made.
+template <Opcode Op>
+[[gnu::always_inline]] inline bool zswap1_then(const uint256* bottom2, const uint256* stack_limit,
+    Position& pos, int64_t& gas, ExecutionState& state, JumpBase jb) noexcept
+{
+    static_assert(instr::has_const_gas_cost(OP_POP) && instr::has_const_gas_cost(OP_JUMP) &&
+                  instr::has_const_gas_cost(OP_SWAP2) && instr::has_const_gas_cost(OP_DUP2));
+    const auto fail = [&](evmc_status_code status) noexcept {
+        state.status = status;
+        return false;
+    };
+    uint256* const s = pos.stack_end;
+    if constexpr (Op == OP_POP)
+    {
+        // Underflow impossible after SWAP1's items.
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_POP]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        s[-2] = s[-1];
+        pos.stack_end = s - 1;
+    }
+    else if constexpr (Op == OP_JUMP)
+    {
+        // JUMP charges 8+1 before destination test.
+        static constexpr int64_t GAS =
+            instr::gas_costs[EVMC_FRONTIER][OP_JUMP] + instr::core::JUMPDEST_GAS;
+        if (INTX_UNLIKELY((gas -= GAS) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        const auto& dst = s[-2];
+        const uint64_t offset = dst[0];
+        const auto& analysis = *state.analysis.baseline;
+        if (INTX_UNLIKELY((dst[1] | dst[2] | dst[3]) != 0 || !jump_dest_ok(analysis, jb, offset)))
+            return fail(EVMC_BAD_JUMP_DESTINATION);
+        s[-2] = s[-1];
+        pos.stack_end = s - 1;
+        pos.code_it = jump_landing(jb, analysis, offset);  // Past the paid-for JUMPDEST.
+        return true;
+    }
+    else if constexpr (Op == OP_SWAP2)
+    {
+        // Three moves do both swaps at once.
+        if (INTX_UNLIKELY(s <= bottom2))
+            return fail(debt_oog<kZiskDeferOOG>(gas, EVMC_STACK_UNDERFLOW));
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_SWAP2]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        const uint256 t = s[-3];
+        s[-3] = s[-2];
+        s[-2] = s[-1];
+        s[-1] = t;
+    }
+    else if constexpr (Op == OP_DUP2)
+    {
+        // DUP2 overflows; moves give [Y, X, Y].
+        if (INTX_UNLIKELY(s == stack_limit))
+            return fail(debt_oog<kZiskDeferOOG>(gas, EVMC_STACK_OVERFLOW));
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_DUP2]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        s[0] = s[-1];
+        s[-1] = s[-2];
+        s[-2] = s[0];
+        pos.stack_end = s + 1;
+    }
+    else
+    {
+        // Missing branch would neither move nor advance.
+        static_assert(!zswap1_fuses(Op));
+        return true;  // Not fused; dispatch_cgoto() does not call this for other opcodes.
+    }
+    pos.code_it += 1;
+    return true;
+}
+
+/// SWAP2 + Op, swap not yet made.
+template <Opcode Op>
+[[gnu::always_inline]] inline bool zswap2_then(Position& pos, int64_t& gas,
+    ExecutionState& state) noexcept
+{
+    static_assert(instr::has_const_gas_cost(OP_POP) && instr::has_const_gas_cost(OP_SWAP1) &&
+                  instr::has_const_gas_cost(OP_ADD));
+    const auto fail = [&](evmc_status_code status) noexcept {
+        state.status = status;
+        return false;
+    };
+    uint256* const s = pos.stack_end;
+    if constexpr (Op == OP_POP)
+    {
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_POP]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        s[-3] = s[-1];  // The swap discards the second item: the third keeps the top.
+        pos.stack_end = s - 1;
+    }
+    else if constexpr (Op == OP_SWAP1)
+    {
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_SWAP1]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        const uint256 t = s[-1];  // The two swaps rotate the three items up by one.
+        s[-1] = s[-2];
+        s[-2] = s[-3];
+        s[-3] = t;
+    }
+    else if constexpr (Op == OP_ADD)
+    {
+        if (INTX_UNLIKELY((gas -= instr::gas_costs[EVMC_FRONTIER][OP_ADD]) < 0))
+            return fail(EVMC_OUT_OF_GAS);
+        s[-2] += s[-3];  // The swap brings the addends together: the third keeps the old top.
+        s[-3] = s[-1];
+        pos.stack_end = s - 1;
+    }
+    else
+    {
+        // Missing branch would neither move nor advance.
+        static_assert(!zswap2_fuses(Op));
+        return true;  // Not fused; dispatch_cgoto() does not call this for other opcodes.
+    }
+    pos.code_it += 1;
+    return true;
+}
+#endif
+
 #if EVMONE_CGOTO_SUPPORTED
 int64_t dispatch_cgoto(
     const CostTable& cost_table, ExecutionState& state, int64_t gas, const uint8_t* code) noexcept
@@ -1930,6 +2562,40 @@ int64_t dispatch_cgoto(
 #define ON_OPCODE_UNDEFINED ON_OPCODE_UNDEFINED_DEFAULT
     };
 #define CGOTO(OP) cgoto_table[OP]
+#if EVMONE_ZISK_PUSH1_FUSION
+    static constexpr void* push1_then_table[] = {
+#define ON_OPCODE(OPCODE) &&ZPUSH1_THEN_##OPCODE,
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED(_) &&ZPUSH1_THEN_UNDEFINED,
+        MAP_OPCODES
+#undef ON_OPCODE
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED ON_OPCODE_UNDEFINED_DEFAULT
+    };
+    static_assert(std::size(push1_then_table) == 256);
+#if EVMONE_ZISK_SWAP_FUSION
+    static constexpr void* swap1_then_table[] = {
+#define ON_OPCODE(OPCODE) &&ZSWAP1_THEN_##OPCODE,
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED(_) &&ZSWAP1_THEN_UNDEFINED,
+        MAP_OPCODES
+#undef ON_OPCODE
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED ON_OPCODE_UNDEFINED_DEFAULT
+    };
+    static_assert(std::size(swap1_then_table) == 256);
+    static constexpr void* swap2_then_table[] = {
+#define ON_OPCODE(OPCODE) &&ZSWAP2_THEN_##OPCODE,
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED(_) &&ZSWAP2_THEN_UNDEFINED,
+        MAP_OPCODES
+#undef ON_OPCODE
+#undef ON_OPCODE_UNDEFINED
+#define ON_OPCODE_UNDEFINED ON_OPCODE_UNDEFINED_DEFAULT
+    };
+    static_assert(std::size(swap2_then_table) == 256);
+#endif
+#endif
 #endif
 
     const auto stack_bottom = state.stack_space.bottom();
@@ -2002,6 +2668,51 @@ int64_t dispatch_cgoto(
     {                                                                                            \
         ON_OPCODE_INVOKE(OPCODE)                                                                 \
     }
+#elif EVMONE_ZISK_PUSH1_FUSION
+#if EVMONE_ZISK_SWAP_FUSION
+#define ZISK_ON_OPCODE_SWAP(OPCODE)                                                              \
+    else if constexpr (OPCODE == OP_SWAP1 || OPCODE == OP_SWAP2)                                 \
+    {                                                                                            \
+        /* The swap's checks; the swap is made by the successor's ZSWAPn_THEN_ entry. */          \
+        if (const auto status = check_requirements<OPCODE, kZiskDeferOOG>(cost_table, gas,                      \
+                position.stack_end, stack_bottom, bottom1, bottom2, stack_limit);                \
+            status != EVMC_SUCCESS)                                                              \
+        {                                                                                        \
+            state.status = status;                                                               \
+            return gas;                                                                          \
+        }                                                                                        \
+        position.code_it += 1;                                                                   \
+        if constexpr (OPCODE == OP_SWAP1)                                                        \
+            goto* swap1_then_table[*position.code_it];                                           \
+        else                                                                                     \
+            goto* swap2_then_table[*position.code_it];                                           \
+    }
+#else
+#define ZISK_ON_OPCODE_SWAP(OPCODE)
+#endif
+#define ON_OPCODE(OPCODE)                                                                        \
+    TARGET_##OPCODE : ASM_COMMENT(OPCODE);                                                       \
+    if constexpr (OPCODE == OP_PUSH1)                                                            \
+    {                                                                                            \
+        /* PUSH1's checks; the push is made by the successor's ZPUSH1_THEN_ entry. */             \
+        if (INTX_UNLIKELY(position.stack_end == stack_limit))                                    \
+        {                                                                                        \
+            state.status = debt_oog<kZiskDeferOOG>(gas, EVMC_STACK_OVERFLOW);                    \
+            return gas;                                                                          \
+        }                                                                                        \
+        if (INTX_UNLIKELY((gas -= 3) < 0))                                                       \
+        {                                                                                        \
+            state.status = EVMC_OUT_OF_GAS;                                                      \
+            return gas;                                                                          \
+        }                                                                                        \
+        position.code_it += 2;                                                                   \
+        goto* push1_then_table[*position.code_it];                                               \
+    }                                                                                            \
+    ZISK_ON_OPCODE_SWAP(OPCODE)                                                                  \
+    else                                                                                         \
+    {                                                                                            \
+        ON_OPCODE_INVOKE(OPCODE)                                                                 \
+    }
 #else
 #define ON_OPCODE(OPCODE)                                                                        \
     TARGET_##OPCODE : ASM_COMMENT(OPCODE);                                                       \
@@ -2011,10 +2722,96 @@ int64_t dispatch_cgoto(
     MAP_OPCODES
 #undef ON_OPCODE
 #undef ON_OPCODE_INVOKE
+#undef ZISK_ON_OPCODE_SWAP
 
 TARGET_OP_UNDEFINED:
-    state.status = EVMC_UNDEFINED_INSTRUCTION;
+    state.status = debt_oog<kZiskDeferOOG>(gas, EVMC_UNDEFINED_INSTRUCTION);
     return gas;
+
+#if EVMONE_ZISK_PUSH1_FUSION
+#if EVMONE_ZISK_MASK_FUSION
+#define ZPUSH1_THEN_PUSH1_SPECIAL                                                                \
+    if (position.code_it[2] == OP_SHL && position.code_it[3] == OP_SUB &&                        \
+        cost_table[OP_SHL] >= 0 && gas >= 9)                                                     \
+    {                                                                                            \
+        gas -= 9;                                                                                \
+        if (!zpush1_shl_sub(stack_bottom, stack_limit, position, gas, state))                    \
+            return gas;                                                                          \
+        goto* CGOTO(*position.code_it);                                                          \
+    }
+#else
+#define ZPUSH1_THEN_PUSH1_SPECIAL
+#endif
+#define ON_OPCODE(OPCODE)                                                                        \
+    ZPUSH1_THEN_##OPCODE : ASM_COMMENT(ZPUSH1_##OPCODE);                                         \
+    if constexpr (zpush1_fuses(OPCODE))                                                          \
+    {                                                                                            \
+        if (!zpush1_then<OPCODE>(cost_table, stack_bottom, position, gas, state))                 \
+            return gas;                                                                          \
+        goto* CGOTO(*position.code_it);                                                          \
+    }                                                                                            \
+    else                                                                                         \
+    {                                                                                            \
+        if constexpr (OPCODE == OP_PUSH1)                                                        \
+        {                                                                                        \
+            ZPUSH1_THEN_PUSH1_SPECIAL                                                            \
+        }                                                                                        \
+        zpush1_commit(position);                                                                 \
+        goto TARGET_##OPCODE;                                                                    \
+    }
+
+    MAP_OPCODES
+#undef ON_OPCODE
+#undef ZPUSH1_THEN_PUSH1_SPECIAL
+
+ZPUSH1_THEN_UNDEFINED:
+    zpush1_commit(position);
+    goto TARGET_OP_UNDEFINED;
+
+#if EVMONE_ZISK_SWAP_FUSION
+#define ON_OPCODE(OPCODE)                                                                        \
+    ZSWAP1_THEN_##OPCODE : ASM_COMMENT(ZSWAP1_##OPCODE);                                         \
+    if constexpr (zswap1_fuses(OPCODE))                                                          \
+    {                                                                                            \
+        if (!zswap1_then<OPCODE>(bottom2, stack_limit, position, gas, state, jb))                \
+            return gas;                                                                          \
+        goto* CGOTO(*position.code_it);                                                          \
+    }                                                                                            \
+    else                                                                                         \
+    {                                                                                            \
+        instr::core::swap<1>(position.stack_end);                                                \
+        goto TARGET_##OPCODE;                                                                    \
+    }
+
+    MAP_OPCODES
+#undef ON_OPCODE
+
+ZSWAP1_THEN_UNDEFINED:
+    instr::core::swap<1>(position.stack_end);
+    goto TARGET_OP_UNDEFINED;
+
+#define ON_OPCODE(OPCODE)                                                                        \
+    ZSWAP2_THEN_##OPCODE : ASM_COMMENT(ZSWAP2_##OPCODE);                                         \
+    if constexpr (zswap2_fuses(OPCODE))                                                          \
+    {                                                                                            \
+        if (!zswap2_then<OPCODE>(position, gas, state))                                          \
+            return gas;                                                                          \
+        goto* CGOTO(*position.code_it);                                                          \
+    }                                                                                            \
+    else                                                                                         \
+    {                                                                                            \
+        instr::core::swap<2>(position.stack_end);                                                \
+        goto TARGET_##OPCODE;                                                                    \
+    }
+
+    MAP_OPCODES
+#undef ON_OPCODE
+
+ZSWAP2_THEN_UNDEFINED:
+    instr::core::swap<2>(position.stack_end);
+    goto TARGET_OP_UNDEFINED;
+#endif
+#endif
 
 #if EVMONE_RV32_DISPATCH
 #define ON_OPCODE(OPCODE)                                                                        \
@@ -2108,12 +2905,12 @@ evmc::Result execute(VM& vm, const evmc_host_interface& host, evmc_host_context*
 
     state.analysis.baseline = &analysis;  // Assign code analysis for instruction implementations.
 
-    const auto& cost_table = get_baseline_cost_table(state.rev);
+    const auto& cost_table = get_baseline_cost_table(static_cast<evmc_revision>(state.rev));
 
     auto* tracer = vm.get_tracer();
     if (INTX_UNLIKELY(tracer != nullptr))
     {
-        tracer->notify_execution_start(state.rev, *state.msg, code);
+        tracer->notify_execution_start(static_cast<evmc_revision>(state.rev), *state.msg, code);
         gas = dispatch<true>(cost_table, state, gas, code_begin, tracer);
     }
     else
@@ -2127,7 +2924,7 @@ evmc::Result execute(VM& vm, const evmc_host_interface& host, evmc_host_context*
     }
 
     // Not const: the result is returned by NRVO (evmc::Result cannot be copied).
-    auto result = make_execution_result(state, gas);
+    auto result = make_execution_result(state, gas, true);
 
     if (INTX_UNLIKELY(tracer != nullptr))
         tracer->notify_execution_end(result.raw());

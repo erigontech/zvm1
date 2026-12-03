@@ -10,6 +10,8 @@
 
 #ifdef SP1
 #include <sp1_syscalls.hpp>
+#elif defined(ZISK)
+#include <zisk_precompiles.hpp>
 #endif
 
 namespace evmone::crypto::bn254
@@ -95,9 +97,44 @@ struct ExtFieldElem
     }
 #endif
 
+#if defined(ZISK)
+    /// Executor reads both operands before writing f1.
+    ExtFieldElem& operator+=(const ExtFieldElem& e) noexcept
+    {
+        if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
+            syscall_bn254_fp2_addmod(reinterpret_cast<size_t*>(coeffs.data()),
+                reinterpret_cast<const size_t*>(e.coeffs.data()));
+        else
+            for (size_t i = 0; i < DEGREE; ++i)
+                coeffs[i] += e.coeffs[i];
+        return *this;
+    }
+
+    ExtFieldElem& operator-=(const ExtFieldElem& e) noexcept
+    {
+        if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
+            syscall_bn254_fp2_submod(reinterpret_cast<size_t*>(coeffs.data()),
+                reinterpret_cast<const size_t*>(e.coeffs.data()));
+        else
+            for (size_t i = 0; i < DEGREE; ++i)
+                coeffs[i] -= e.coeffs[i];
+        return *this;
+    }
+
+    ExtFieldElem& operator*=(const ExtFieldElem& e) noexcept
+    {
+        if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
+            syscall_bn254_fp2_mulmod(reinterpret_cast<size_t*>(coeffs.data()),
+                reinterpret_cast<const size_t*>(e.coeffs.data()));
+        else
+            *this = multiply(*this, e);
+        return *this;
+    }
+#endif
+
     friend constexpr ExtFieldElem operator+(const ExtFieldElem& e1, const ExtFieldElem& e2) noexcept
     {
-#if defined(SP1) || defined(SP1TURBO)
+#if defined(SP1) || defined(SP1TURBO) || defined(ZISK)
         if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
         {
             auto res = e1;
@@ -119,7 +156,7 @@ struct ExtFieldElem
 
     friend constexpr ExtFieldElem operator-(const ExtFieldElem& e1, const ExtFieldElem& e2) noexcept
     {
-#if defined(SP1) || defined(SP1TURBO)
+#if defined(SP1) || defined(SP1TURBO) || defined(ZISK)
         if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
         {
             auto res = e1;
@@ -141,7 +178,7 @@ struct ExtFieldElem
 
     friend constexpr ExtFieldElem operator-(const ExtFieldElem& e) noexcept
     {
-#if defined(SP1) || defined(SP1TURBO)
+#if defined(SP1) || defined(SP1TURBO) || defined(ZISK)
         if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
         {
             ExtFieldElem res = {};
@@ -160,7 +197,7 @@ struct ExtFieldElem
     [[gnu::always_inline]] friend constexpr ExtFieldElem operator*(
         const ExtFieldElem& e1, const ExtFieldElem& e2) noexcept
     {
-#if defined(SP1) || defined(SP1TURBO)
+#if defined(SP1) || defined(SP1TURBO) || defined(ZISK)
         if constexpr (std::is_same_v<ConfigT, bn254::Fq2Config>)
         {
             auto res = e1;

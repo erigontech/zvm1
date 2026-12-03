@@ -30,12 +30,28 @@ struct BalanceCheckScope
     const BalanceCheckScope check{at_least};
     return intx::be::load<intx::uint256>(host.get_balance(addr));
 }
+/// As above, through the C++ host when there is one, seeded with the frame's account node.
+[[gnu::always_inline]] inline intx::uint256 balance_for_check(evmc::HostContext& host,
+    evmc::Host* cpp_host, void* acc_in, const evmc::address& addr,
+    const intx::uint256& at_least) noexcept
+{
+    const BalanceCheckScope check{at_least};
+    return intx::be::load<intx::uint256>(
+        cpp_host != nullptr ? cpp_host->get_balance(addr, acc_in) : host.get_balance(addr));
+}
 #else
 /// Guests record nothing: this is the plain read the check always was.
 [[gnu::always_inline]] inline intx::uint256 balance_for_check(
     evmc::HostContext& host, const evmc::address& addr, const intx::uint256&) noexcept
 {
     return intx::be::load<intx::uint256>(host.get_balance(addr));
+}
+[[gnu::always_inline]] inline intx::uint256 balance_for_check(evmc::HostContext& host,
+    evmc::Host* cpp_host, void* acc_in, const evmc::address& addr,
+    const intx::uint256&) noexcept
+{
+    return intx::be::load<intx::uint256>(
+        cpp_host != nullptr ? cpp_host->get_balance(addr, acc_in) : host.get_balance(addr));
 }
 #endif
 }  // namespace evmone

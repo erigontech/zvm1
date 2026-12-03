@@ -21,6 +21,8 @@
 
 #if defined(SP1TURBO) || defined(SP1)
 #include <sp1_syscalls.hpp>
+#elif defined(ZISK)
+#include <zisk_precompiles.hpp>
 #endif
 
 namespace evmone::crypto::secp256k1
@@ -486,6 +488,18 @@ std::optional<uint256> decompress(const uint256& x, bool y_parity) noexcept
     else
         return sp1_submod(uint256{0}, *y);  // Return (0 - y) mod p
 }
+#elif defined(ZISK)
+
+/// Decompress via a checked sqrt hint; x < p.
+std::optional<uint256> decompress(const uint256& x, bool y_parity) noexcept
+{
+    constexpr auto& P = Curve::FIELD_PRIME;
+    const auto y_squared = zisk::arith256_mod(zisk::mulmod256(x, x, P), x, uint256{7}, P);
+    uint256 y;
+    if (!zisk::secp256k1_fp_sqrt(y_squared, y_parity, y))
+        return std::nullopt;
+    return y;
+}
 #endif
 
 
@@ -496,7 +510,7 @@ evmc::address to_address(const AffinePoint& pt) noexcept
     return to_address(serialized);
 }
 
-#if defined(SP1TURBO) || defined(SP1)
+#if defined(SP1TURBO) || defined(SP1) || defined(ZISK)
 namespace
 {
 constexpr auto Gx_val = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798_u256;
@@ -532,11 +546,24 @@ constexpr sp1_AffinePoint sp1_G = {
 #endif
 
 /// Add non-zero p to non-zero r with first-limb fast reject on x-coordinate.
-[[gnu::always_inline]] inline bool sp1_secp256k1_add_nz(sp1_AffinePoint r, const sp1_AffinePoint p) noexcept
+/// cached: hot add writes only p2.
+[[gnu::always_inline]] inline bool sp1_secp256k1_add_nz(sp1_AffinePoint r, const sp1_AffinePoint p
+#if defined(ZISK)
+    , zisk::InOutParams* cached = nullptr
+#endif
+    ) noexcept
 {
     // Quick reject on first limb of x-coordinate (~1/2^64 false positive).
     if (r[0] != p[0]) [[likely]]
     {
+#if defined(ZISK)
+        if (cached != nullptr) [[likely]]
+        {
+            cached->p2 = p;
+            zisk::secp256k1_add(*cached);
+            return true;
+        }
+#endif
         syscall_secp256k1_add(r, p);
         return true;
     }
@@ -665,7 +692,8 @@ void sp1_msm(sp1_AffinePoint r, const uint256& u, const sp1_AffinePoint p,
     }
 }
 
-#ifndef SP1TURBO
+// GLV: SP1 Hypercube and ZisK.
+#if (defined(SP1) && !defined(SP1TURBO)) || defined(ZISK)
 // GLV endomorphism: phi(x, y) = (BETA * x, y) = LAMBDA * (x, y). A scalar splits as
 // k = k1 + k2 * LAMBDA (mod N) with |k1|, |k2| < 2^128 (see GLV_G1), so u*G + v*Q becomes four
 // half-length scalars sharing one run of 128 doublings.
@@ -682,6 +710,21 @@ constexpr sp1_AffinePoint sp1_GpPhiG = {GpPhiGx_val[0], GpPhiGx_val[1], GpPhiGx_
     GpPhiGx_val[3], GpPhiGy_val[0], GpPhiGy_val[1], GpPhiGy_val[2], GpPhiGy_val[3]};
 constexpr sp1_AffinePoint sp1_GmPhiG = {GmPhiGx_val[0], GmPhiGx_val[1], GmPhiGx_val[2],
     GmPhiGx_val[3], GmPhiGy_val[0], GmPhiGy_val[1], GmPhiGy_val[2], GmPhiGy_val[3]};
+
+#if defined(ZISK)
+// y-flipped entries; picks replace negate
+constexpr auto NGy_val = Curve::FIELD_PRIME - Gy_val;
+constexpr auto NGpPhiGy_val = Curve::FIELD_PRIME - GpPhiGy_val;
+constexpr auto NGmPhiGy_val = Curve::FIELD_PRIME - GmPhiGy_val;
+constexpr sp1_AffinePoint sp1_NG = {
+    Gx_val[0], Gx_val[1], Gx_val[2], Gx_val[3], NGy_val[0], NGy_val[1], NGy_val[2], NGy_val[3]};
+constexpr sp1_AffinePoint sp1_NPhiG = {PhiGx_val[0], PhiGx_val[1], PhiGx_val[2], PhiGx_val[3],
+    NGy_val[0], NGy_val[1], NGy_val[2], NGy_val[3]};
+constexpr sp1_AffinePoint sp1_NGpPhiG = {GpPhiGx_val[0], GpPhiGx_val[1], GpPhiGx_val[2],
+    GpPhiGx_val[3], NGpPhiGy_val[0], NGpPhiGy_val[1], NGpPhiGy_val[2], NGpPhiGy_val[3]};
+constexpr sp1_AffinePoint sp1_NGmPhiG = {GmPhiGx_val[0], GmPhiGx_val[1], GmPhiGx_val[2],
+    GmPhiGx_val[3], NGmPhiGy_val[0], NGmPhiGy_val[1], NGmPhiGy_val[2], NGmPhiGy_val[3]};
+#endif
 
 /// p + q in affine coordinates, for p != +-q (the table constants above, checked below).
 constexpr AffinePoint affine_add(const AffinePoint& p, const AffinePoint& q) noexcept
@@ -707,8 +750,15 @@ struct GlvHalf
 /// round(k * g / 2^384).
 inline uint256 mul_shift_384(const uint256& k, const uint256& g) noexcept
 {
+#if defined(ZISK)
+    uint64_t dl[4];
+    uint64_t dh[4];
+    zisk::arith256(&k[0], &g[0], &zisk::kZero256[0], dl, dh);
+    return uint256{dh[2], dh[3], 0, 0} + (dh[1] >> 63);
+#else
     const auto p = intx::umul(k, g);
     return uint256{p[6], p[7], 0, 0} + (p[5] >> 63);
+#endif
 }
 
 inline GlvHalf glv_half(const uint256& t) noexcept
@@ -720,6 +770,15 @@ inline GlvHalf glv_half(const uint256& t) noexcept
 
 inline void glv_split(const uint256& k, GlvHalf& k1, GlvHalf& k2) noexcept
 {
+#if defined(ZISK)
+    uint64_t h[10];
+    if (zisk::secp256k1_glv_decompose(k, h)) [[likely]]
+    {
+        k1 = GlvHalf{h[0], h[1], h[8] != 0};
+        k2 = GlvHalf{h[4], h[5], h[9] != 0};
+        return;
+    }
+#endif
     const auto c1 = mul_shift_384(k, GLV_G1);
     const auto c2 = mul_shift_384(k, GLV_G2);
     // Exact small values, computed modulo 2^256: k2 = -c1 b1 - c2 b2, k1 = k - c1 a1 - c2 a2.
@@ -734,15 +793,39 @@ inline void sp1_negate(sp1_AffinePoint r) noexcept
     y = Curve::FIELD_PRIME - y;
 }
 
+#if defined(ZISK)
+struct Spread8
+{
+    uint64_t v[256];
+};
+
+constexpr Spread8 make_spread8() noexcept
+{
+    Spread8 t{};
+    for (unsigned b = 0; b < 256; ++b)
+        for (unsigned i = 0; i < 8; ++i)
+            if ((b >> i) & 1)
+                t.v[b] |= 1ULL << (4 * i);
+    return t;
+}
+
+inline constexpr Spread8 SPREAD8 = make_spread8();
+#endif
+
 /// Spreads the 16 bits of x to bits 0, 4, 8, ..., 60.
 inline uint64_t spread4(uint64_t x) noexcept
 {
+#if defined(ZISK)
+    const unsigned lo = static_cast<unsigned>(x) & 0xffU;
+    return SPREAD8.v[lo] | (SPREAD8.v[(static_cast<unsigned>(x) >> 8) & 0xffU] << 32);
+#else
     x &= 0xffff;
     x = (x | (x << 24)) & 0x000000ff000000ff;
     x = (x | (x << 12)) & 0x000f000f000f000f;
     x = (x | (x << 6)) & 0x0303030303030303;
     x = (x | (x << 3)) & 0x1111111111111111;
     return x;
+#endif
 }
 
 /// SP1 u×G + v×Q with the GLV endomorphism. Falls back to sp1_msm() when a table entry is the
@@ -755,6 +838,14 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
 
     // t[i] is the sum of the signed bases selected by the bits of i: G, phi(G), Q, phi(Q).
     sp1_AffinePoint t[16];
+#if defined(ZISK)
+    std::copy_n(k[0].neg ? sp1_NG : sp1_G, SP1_POINT_SIZE, t[1]);
+    std::copy_n(k[1].neg ? sp1_NPhiG : sp1_PhiG, SP1_POINT_SIZE, t[2]);
+    if (const bool same_sign = k[0].neg == k[1].neg; k[0].neg)
+        std::copy_n(same_sign ? sp1_NGpPhiG : sp1_NGmPhiG, SP1_POINT_SIZE, t[3]);
+    else
+        std::copy_n(same_sign ? sp1_GpPhiG : sp1_GmPhiG, SP1_POINT_SIZE, t[3]);
+#else
     std::copy_n(sp1_G, SP1_POINT_SIZE, t[1]);
     std::copy_n(sp1_PhiG, SP1_POINT_SIZE, t[2]);
     std::copy_n(k[0].neg == k[1].neg ? sp1_GpPhiG : sp1_GmPhiG, SP1_POINT_SIZE, t[3]);
@@ -765,21 +856,41 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
     }
     if (k[1].neg)
         sp1_negate(t[2]);
+#endif
     std::copy_n(q, SP1_POINT_SIZE, t[4]);
     if (k[2].neg)
         sp1_negate(t[4]);
+#if defined(ZISK)
+    reinterpret_cast<uint256&>(t[8][0]) = zisk::mulmod256(Curve::BETA,
+        reinterpret_cast<const uint256&>(q[0]), Curve::FIELD_PRIME);
+#else
     sp1_mulmod(reinterpret_cast<uint256&>(t[8][0]), Curve::BETA, reinterpret_cast<const uint256&>(q[0]));
+#endif
     std::copy_n(&q[SP1_POINT_SIZE / 2], SP1_POINT_SIZE / 2, &t[8][SP1_POINT_SIZE / 2]);
     if (k[3].neg)
         sp1_negate(t[8]);
     std::copy_n(t[4], SP1_POINT_SIZE, t[12]);
-    sp1_secp256k1_add(t[12], t[8]);
+#if defined(ZISK)
+    // add_nz zeroes on false; t[4],t[8] never zero
+    bool bad = !sp1_secp256k1_add_nz(t[12], t[8]);
     for (const unsigned hi : {4u, 8u, 12u})
     {
         for (const unsigned lo : {1u, 2u, 3u})
         {
             std::copy_n(t[lo], SP1_POINT_SIZE, t[hi | lo]);
-            sp1_secp256k1_add(t[hi | lo], t[hi]);
+            bad |= !sp1_secp256k1_add_nz(t[hi | lo], t[hi]);
+        }
+    }
+    if (bad) [[unlikely]]
+        return sp1_msm(r, u, sp1_G, v, q);
+#else
+    sp1_secp256k1_add_nz(t[12], t[8]);
+    for (const unsigned hi : {4u, 8u, 12u})
+    {
+        for (const unsigned lo : {1u, 2u, 3u})
+        {
+            std::copy_n(t[lo], SP1_POINT_SIZE, t[hi | lo]);
+            sp1_secp256k1_add_nz(t[hi | lo], t[hi]);
         }
     }
     for (unsigned i = 4; i < 16; ++i)
@@ -787,6 +898,7 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
         if (is_zero(t[i])) [[unlikely]]
             return sp1_msm(r, u, sp1_G, v, q);
     }
+#endif
 
     // Digits d = bit(k0) | bit(k1) << 1 | bit(k2) << 2 | bit(k3) << 3, 16 per word, bit 16w + j
     // at nibble j of word w.
@@ -821,6 +933,47 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
     --left;
 
     bool nz = true;
+#if defined(ZISK)
+    zisk::InOutParams ap{r, nullptr};
+    auto step = [&]() noexcept {
+        const auto idx = static_cast<unsigned>(dw >> 60);
+        dw <<= 4;
+        if (nz) [[likely]]
+        {
+            syscall_secp256k1_double(r);
+            if (idx != 0)
+                nz = sp1_secp256k1_add_nz(r, t[idx], &ap);
+        }
+        else
+        {
+            // Accumulator at infinity: identity-safe ops.
+            if (idx != 0)
+                sp1_secp256k1_add(r, t[idx]);
+            nz = !is_zero(r);
+        }
+    };
+    for (;;)
+    {
+        // Unroll 4: amortise the nibble counter.
+        while (left >= 4)
+        {
+            step();
+            step();
+            step();
+            step();
+            left -= 4;
+        }
+        while (left != 0)
+        {
+            step();
+            --left;
+        }
+        if (--w < 0)
+            break;
+        dw = d[w];
+        left = 16;
+    }
+#else
     for (;;)
     {
         for (; left != 0; --left)
@@ -846,6 +999,7 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
         dw = d[w];
         left = 16;
     }
+#endif
 }
 #endif
 }  // namespace
@@ -1055,7 +1209,41 @@ std::optional<evmc::address> ecrecover(std::span<const uint8_t, 32> hash,
     std::span<const uint8_t, 32> r_bytes, std::span<const uint8_t, 32> s_bytes, bool parity,
     RecoveryMode mode) noexcept
 {
-#if defined(SP1TURBO) || defined(SP1)
+#if defined(ZISK)
+    // Plain-form scalars, checked fcall inverse.
+    constexpr auto& N = Curve::ORDER;
+    const auto r_val = intx::be::unsafe::load<uint256>(r_bytes.data());
+    if (r_val == 0 || r_val >= N)
+        return std::nullopt;
+    const auto s_val = intx::be::unsafe::load<uint256>(s_bytes.data());
+    const auto s_limit = mode == RecoveryMode::strict ? N / 2 + 1 : N;
+    if (s_val == 0 || s_val >= s_limit)
+        return std::nullopt;
+
+    const auto r_inv = zisk::secp256k1_fn_inv(r_val);
+    const auto zr = zisk::mulmod256(intx::be::unsafe::load<uint256>(hash.data()), r_inv, N);
+    const auto u1 = zr == 0 ? zr : N - zr;
+    const auto u2 = zisk::mulmod256(s_val, r_inv, N);
+
+    // Point decompression and ZisK point operations (SP1-shaped shims).
+    const auto y = decompress(r_val, parity);
+    if (!y.has_value())
+        return std::nullopt;
+    // Limbs match sp1_point_from_bytes; no BE round trip.
+    const sp1_AffinePoint sp1_R = {r_val[0], r_val[1], r_val[2], r_val[3],
+        (*y)[0], (*y)[1], (*y)[2], (*y)[3]};
+
+    // GLV: four 128-bit halves, one doubling run.
+    sp1_AffinePoint sp1_Q;
+    sp1_msm_glv(sp1_Q, u1, u2, sp1_R);
+
+    if (is_zero(sp1_Q)) [[unlikely]]
+        return std::nullopt;
+
+    uint8_t serialized[64];
+    sp1_point_to_bytes(serialized, sp1_Q);
+    return to_address(serialized);
+#elif defined(SP1TURBO) || defined(SP1)
     uint256 r, s;
     if (!parse_signature(r_bytes, s_bytes, mode, r, s))
         return std::nullopt;

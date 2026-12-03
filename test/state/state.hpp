@@ -12,6 +12,7 @@
 #include "state_diff.hpp"
 #include "state_view.hpp"
 #include "transaction.hpp"
+#include <cassert>
 #include <variant>
 
 namespace evmone::state
@@ -31,7 +32,7 @@ class State
 
     struct JournalAccountFlags : JournalBase
     {
-        evmc_access_status access_status;
+        AccessStatus access_status;
         bool nonexistent;
         bool destructed;
         bool erase_if_empty;
@@ -41,7 +42,7 @@ class State
     {
         StorageValue* slot = nullptr;  ///< Storage slot in a node-based container (stable refs).
         bytes32 prev_value;
-        evmc_access_status prev_access_status;
+        AccessStatus prev_access_status;
         bool prev_loaded;  ///< A slot warmed before loading has no value to restore.
     };
 
@@ -74,6 +75,10 @@ class State
     /// reverts and overwrites leave stale ones, which get_code() skips by re-checking the hash.
     std::unordered_multimap<bytes32, address> m_changed_code_addresses;
 
+    [[gnu::noinline]] void load_initial(Account& acc, const evmc_address& addr) noexcept;
+    [[gnu::noinline]] bytes_view resolve_code(Account& a, const evmc_address& addr);
+    [[gnu::noinline]] void create_touched(Account& acc);
+
 public:
     explicit State(const StateView& state_view) noexcept : m_initial{state_view}
     {
@@ -90,17 +95,48 @@ public:
     //   an alternative to operator[] with different inlining hints: GCC 15/16 inline its lookup.
 
     /// Returns the account at the address without loading it from the initial state.
-    Account& access(const address& addr) noexcept { return m_modified[addr]; }
+    Account& access(const evmc_address& addr) noexcept { return m_modified[evmc::internal::as_cpp(&addr)]; }
 
     /// Returns the account at the address. An account absent from the state is returned as a
     /// node flagged nonexistent, so the reference is always valid and the flag is the answer to
     /// "does this account exist?".
-    Account& get(const address& addr) noexcept;
+    Account& get(const evmc_address& addr) noexcept
+    {
+        auto& acc = access(addr);
+        if (!acc.loaded) [[unlikely]]
+            load_initial(acc, addr);
+        // A nonexistent account is readable: its zero fields are what a missing account holds.
+        assert(!acc.nonexistent ||
+               (acc.is_empty() && !acc.erase_if_empty && !acc.just_created && !acc.code_changed));
+        return acc;
+    }
+
+    /// get() on a known, stable node.
+    Account& get(Account& acc, const evmc_address& addr) noexcept
+    {
+        if (!acc.loaded) [[unlikely]]
+            load_initial(acc, addr);
+        return acc;
+    }
 
     /// Gets an existing account or creates new erasable account without journaling.
-    Account& get_or_insert(const address& addr);
+    Account& get_or_insert(const evmc_address& addr);
 
-    bytes_view get_code(const address& addr);
+    bytes_view get_code(const evmc_address& addr) { return get_code(get(addr), addr); }
+
+    bytes_view get_code(Account& a, const evmc_address& addr)
+    {
+        if (!a.loaded) [[unlikely]]
+            load_initial(a, addr);
+        // A nonexistent account has the empty code hash, so it needs no separate check.
+        if (a.code_hash == Account::EMPTY_CODE_HASH)
+            return {};
+        // Non-empty only if this transaction wrote the code; every writer either leaves it
+        // non-empty or sets code_hash to EMPTY_CODE_HASH, which the check above catches.
+        if (!a.code.empty())
+            return a.code;
+        return resolve_code(a, addr);
+    }
 
     void add_changed_code_address(const bytes32& code_hash, const address& addr)
     {
@@ -131,10 +167,28 @@ public:
 
     /// Gets the account, creating it if it doesn't exist. The creation is journaled.
     /// @return The account and whether it has been created.
-    std::pair<Account&, bool> get_or_create(const address& addr);
+    std::pair<Account&, bool> get_or_create(const evmc_address& addr);
+
+    /// get_or_create() on a known, stable node.
+    std::pair<Account&, bool> get_or_create(Account& acc, const evmc_address& addr);
 
     /// Touches (as in EIP-161) an existing account or creates new erasable account.
-    Account& touch(const address& addr);
+    Account& touch(const evmc_address& addr)
+    {
+        auto& acc = get(addr);
+        if (!acc.erase_if_empty && acc.is_empty())  // Also true for a nonexistent account.
+            create_touched(acc);
+        return acc;
+    }
+
+    /// touch() on a known, stable node.
+    Account& touch(Account& acc, const evmc_address& addr)
+    {
+        get(acc, addr);
+        if (!acc.erase_if_empty && acc.is_empty())
+            create_touched(acc);
+        return acc;
+    }
 
     void journal_balance_change(Account& acc);
 

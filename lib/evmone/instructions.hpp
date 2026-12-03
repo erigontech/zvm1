@@ -17,11 +17,31 @@
 
 #ifdef SP1
 #include <sp1_syscalls.hpp>
+#elif defined(ZISK)
+#include <zisk_precompiles.hpp>
 #endif
 
 namespace evmone
 {
 using code_iterator = const uint8_t*;
+
+#if defined(ZISK)
+/// Index of the single set bit, else -1.
+[[gnu::always_inline]] inline int pow2_bit(const uint256& x) noexcept
+{
+    int bit = -1;
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto w = x[i];
+        if (w == 0)
+            continue;
+        if (bit >= 0 || (w & (w - 1)) != 0)
+            return -1;
+        bit = 64 * i + static_cast<int>(std::countr_zero(w));
+    }
+    return bit;
+}
+#endif  // ZISK
 
 #if (defined(__riscv) && !defined(__riscv_zbb)) || defined(EVMONE_RV32_DISPATCH_TEST)
 /// A 32-bit word of a uint256 (stored as 64-bit words): may alias them. Every word access to a
@@ -238,6 +258,18 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
         return gas_left;
     }
 #endif
+#if defined(ZISK)
+    if (new_words == current_words + 1) [[likely]]
+    {
+        // C(n + 1) - C(n), exact at any size.
+        const uint64_t n = current_words;
+        const auto cost = 3 + static_cast<int64_t>((((n * n) & 511) + 2 * n + 1) >> 9);
+        gas_left -= cost;
+        if (gas_left >= 0) [[likely]]
+            memory.grow(static_cast<size_t>(new_words) * word_size);
+        return gas_left;
+    }
+#endif
     // The square must be computed in 64 bits: it wraps uint32 once memory crosses
     // 2MB (65536 words), which turns the cost delta negative-then-huge and OOGs the
     // frame. On rv32im a 32x32->64 multiply is still a single mul/mulhu pair.
@@ -384,6 +416,72 @@ inline bool check_memory_for_mstore(
 }
 #endif
 
+#if defined(ZISK)
+/// rv64 port of the rv32 check_memory32() above.
+[[gnu::always_inline]] inline bool check_memory32(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    const uint64_t* const w = reinterpret_cast<const uint64_t*>(&offset);
+    if ((w[3] | w[2] | w[1]) != 0) [[unlikely]]
+        return false;
+
+    const uint64_t w0 = w[0];
+    if (w0 >= memory.limit32()) [[unlikely]]
+    {
+        if (w0 > max_buffer_size)
+            return false;
+        gas_left = grow_memory(gas_left, memory, w0 + 32);
+        if (gas_left < 0) [[unlikely]]
+            return false;
+    }
+    at = static_cast<size_t>(w0);
+    return true;
+}
+
+/// rv64 port of the rv32 check_memory_for_mstore() above.
+[[gnu::always_inline]] inline bool check_memory_for_mstore(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    const uint64_t* const w = reinterpret_cast<const uint64_t*>(&offset);
+    if ((w[3] | w[2] | w[1]) != 0) [[unlikely]]
+        return false;
+
+    const uint64_t w0 = w[0];
+    if (w0 >= memory.limit32()) [[unlikely]]
+    {
+        if (w0 == 0x40 && memory.size() == 0) [[unlikely]]
+        {
+            // Solidity prologue: 3 words cost 9.
+            if ((gas_left -= 9) < 0)
+                return false;
+            memory.grow_empty_for_store_at_64();
+            at = 0x40;
+            return true;
+        }
+        const auto size = memory.size();
+        if (w0 <= size && size + word_size <= memory.capacity())
+        {
+            const auto n = size >> 5;
+            const auto cost = 3 + static_cast<int64_t>((((n * n) & 511) + 2 * n + 1) >> 9);
+            if ((gas_left -= cost) < 0)
+                return false;
+            memory.grow_word_for_store(static_cast<size_t>(w0));
+        }
+        else
+        {
+            // Only growing can pass the cap.
+            if (w0 > max_buffer_size)
+                return false;
+            gas_left = grow_memory(gas_left, memory, w0 + 32);
+            if (gas_left < 0) [[unlikely]]
+                return false;
+        }
+    }
+    at = static_cast<size_t>(w0);
+    return true;
+}
+#endif
+
 /// Check memory requirements for "copy" instructions.
 inline bool check_memory(
     int64_t& gas_left, Memory& memory, const uint256& offset, const uint256& size) noexcept
@@ -410,6 +508,26 @@ inline bool check_memory(
 namespace instr::core
 {
 
+/// Low limb first: most values are nonzero.
+inline bool is_zero_fast(const uint256& x) noexcept
+{
+    if (x[0] != 0) [[likely]]
+        return false;
+    return (x[1] | x[2] | x[3]) == 0;
+}
+
+/// High limb first: unequal usually differ high.
+inline bool eq_fast(const uint256& a, const uint256& b) noexcept
+{
+    if (a[3] != b[3])
+        return false;
+    if (a[2] != b[2])
+        return false;
+    if (a[1] != b[1])
+        return false;
+    return a[0] == b[0];
+}
+
 /// The "core" instruction implementations.
 ///
 /// These are minimal EVM instruction implementations which assume:
@@ -433,7 +551,9 @@ inline constexpr auto invalid = stop_impl<EVMC_INVALID_INSTRUCTION>;
 
 inline void add(StackTop stack) noexcept
 {
-#if defined(AIRBENDER) && defined(__riscv)
+#if defined(ZISK)
+    zisk::add256(&stack[0][0], &stack[1][0], 0, &stack[1][0]);  // c may alias b.
+#elif defined(AIRBENDER) && defined(__riscv)
     // CSR ADD: *x10 += *x11, result at *x10.
     // stack[0] = top, stack[1] = below. Result goes into stack[1] (new top after dispatch -1).
     register uintptr_t r10 asm("x10") = reinterpret_cast<uintptr_t>(&stack[1]);
@@ -447,7 +567,10 @@ inline void add(StackTop stack) noexcept
 
 inline void mul(StackTop stack) noexcept
 {
-#if defined(AIRBENDER) && defined(__riscv)
+#if defined(ZISK)
+    zisk::arith256(&stack[0][0], &stack[1][0], &zisk::kZero256[0], &stack[1][0],
+        &stack[0][0]);  // dh into popped slot.
+#elif defined(AIRBENDER) && defined(__riscv)
     // CSR MUL_LOW: *x10 = low256(*x10 * *x11), result at *x10.
     // EVM MUL is mod 2^256 = low word. x10 != x11 (adjacent stack slots).
     register uintptr_t r10 asm("x10") = reinterpret_cast<uintptr_t>(&stack[1]);
@@ -568,6 +691,34 @@ inline void div(StackTop stack) noexcept
     else
         div_top<0>(x, v, w0, 0);
 }
+#elif defined(ZISK)
+inline void div(StackTop stack) noexcept
+{
+    auto& v = stack[1];
+    if (is_zero_fast(v)) [[unlikely]]
+    {
+        v = 0;
+        return;
+    }
+    // Pow2 shift beats the hint fcall.
+    if ((v[3] | v[2] | v[1]) == 0)
+    {
+        const auto d = v[0];
+        if ((d & (d - 1)) == 0)
+        {
+            const auto shift = static_cast<unsigned>(__builtin_ctzll(d));
+            v = stack[0] >> shift;
+            return;
+        }
+    }
+    if (const int bit = pow2_bit(v); bit > 0)
+    {
+        v = stack[0] >> bit;
+        return;
+    }
+    // Fcall hint, verified guest-side (H1).
+    v = zisk::udivrem(stack[0], v).quot;
+}
 #else
 inline void div(StackTop stack) noexcept
 {
@@ -598,11 +749,19 @@ inline void div(StackTop stack) noexcept
 }
 #endif
 
+#if defined(ZISK)
+inline void sdiv(StackTop stack) noexcept
+{
+    auto& v = stack[1];
+    v = zisk::sdivrem256(stack[0], v).quot;
+}
+#else
 inline void sdiv(StackTop stack) noexcept
 {
     auto& v = stack[1];
     v = v != 0 ? intx::sdivrem(stack[0], v).quot : 0;
 }
+#endif
 
 inline void mod(StackTop stack) noexcept
 {
@@ -626,7 +785,10 @@ inline void mod(StackTop stack) noexcept
             return;
         }
     }
-#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
+#if defined(ZISK)
+    // Constrained precompile; no hint verification needed.
+    v = zisk::umod256(stack[0], v);
+#elif defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     // The remainder alone, written straight into the divisor's slot.
     intx::internal::div32::urem(stack[0], v, v);
 #else
@@ -634,11 +796,19 @@ inline void mod(StackTop stack) noexcept
 #endif
 }
 
+#if defined(ZISK)
+inline void smod(StackTop stack) noexcept
+{
+    auto& v = stack[1];
+    v = zisk::sdivrem256(stack[0], v).rem;
+}
+#else
 inline void smod(StackTop stack) noexcept
 {
     auto& v = stack[1];
     v = v != 0 ? intx::sdivrem(stack[0], v).rem : 0;
 }
+#endif
 
 #if ((defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || \
         defined(EVMONE_RV32_DISPATCH_TEST)) && \
@@ -738,6 +908,8 @@ inline void addmod(StackTop stack) noexcept
         if (m >= x)  // TODO: untested.
             m -= x;
     }
+#elif defined(ZISK)
+    m = zisk::addmod256(x, y, m);
 #else
     m = intx::addmod(x, y, m);
 #endif
@@ -749,7 +921,11 @@ inline void mulmod(StackTop stack) noexcept
     const auto& y = stack[1];
     auto& m = stack[2];
 
+#if defined(ZISK)
+    if (is_zero_fast(m)) [[unlikely]]
+#else
     if (m == 0) [[unlikely]]
+#endif
     {
         m = 0;
         return;
@@ -779,6 +955,8 @@ inline void mulmod(StackTop stack) noexcept
     r12 = 0x10;  // MUL_HIGH
     asm volatile("csrrw x0, 0x7CA, x0" : "+r"(r12) : "r"(r10), "r"(r11) : "memory");
     intx::internal::div32::mulmod_reduce(p, m);
+#elif defined(ZISK)
+    m = zisk::mulmod256(x, y, m);
 #else
     m = intx::mulmod(x, y, m);
 #endif
@@ -854,7 +1032,40 @@ inline void mulmod(StackTop stack) noexcept
     }
 #endif
 
-#if defined(AIRBENDER) && defined(__riscv)
+#if defined(ZISK)
+    // (2^j)^e is a shift, or 0.
+    if (const int j = pow2_bit(base); j >= 0)
+    {
+        uint64_t s = 256;
+        if (j == 0)
+            s = 0;
+        else if ((exponent[3] | exponent[2] | exponent[1]) == 0 && exponent[0] < 256)
+            s = static_cast<uint64_t>(j) * exponent[0];
+        exponent = 0;
+        if (s < 256)
+            exponent[s >> 6] = uint64_t{1} << (s & 63);
+        return {EVMC_SUCCESS, gas_left};
+    }
+
+    if ((exponent[3] | exponent[2] | exponent[1] | exponent[0]) == 0) [[unlikely]]
+    {
+        exponent = 1;  // Also 0^0.
+        return {EVMC_SUCCESS, gas_left};
+    }
+
+    // Left-to-right square-and-multiply.
+    const auto bw = static_cast<unsigned>(intx::bit_width(exponent));
+    alignas(32) uint256 result = base;
+    alignas(32) uint256 dh;
+    for (unsigned i = bw - 1; i > 0; --i)
+    {
+        zisk::arith256(&result[0], &result[0], &zisk::kZero256[0], &result[0], &dh[0]);
+        if ((exponent[(i - 1) >> 6] >> ((i - 1) & 63)) & 1)
+            zisk::arith256(&result[0], &base[0], &zisk::kZero256[0], &result[0], &dh[0]);
+    }
+    exponent = result;
+    return {EVMC_SUCCESS, gas_left};
+#elif defined(AIRBENDER) && defined(__riscv)
     // CSR-accelerated binary exponentiation.
     // We keep result and tmp as fixed aligned buffers and use CSR MUL_LOW + MEMCOPY
     // to avoid the per-multiply copy overhead of intx::operator*.
@@ -1069,6 +1280,8 @@ inline void eq(StackTop stack) noexcept
     register uint32_t r12 asm("x12") = 0x20;  // EQ
     asm volatile("csrrw x0, 0x7CA, x0" : "+r"(r12) : "r"(r10), "r"(r11) : "memory");
     stack[1] = uint64_t{r12 != 0};
+#elif defined(ZISK)
+    stack[1] = uint64_t{eq_fast(stack[0], stack[1])};
 #else
     stack[1] = uint64_t{stack[0] == stack[1]};
 #endif
@@ -1092,6 +1305,9 @@ inline void iszero(StackTop stack) noexcept
     // Slow path: low 64 bits are zero, check remaining.
     const uint32_t upper = w[2] | w[3] | w[4] | w[5] | w[6] | w[7];
     x = uint64_t{upper == 0};
+#elif defined(ZISK)
+    auto& x = stack.top();
+    x = uint64_t{is_zero_fast(x)};
 #else
     // Direct word check avoids constructing a uint256{0} for comparison.
     auto& x = stack.top();
@@ -1201,11 +1417,20 @@ inline void clz(StackTop stack) noexcept
     stack.top() = clz(stack.top());
 }
 
-#ifdef EVMONE_WORD_LAYOUT
+#if defined(EVMONE_WORD_LAYOUT) || defined(ZISK)
 namespace keccak_memo
 {
 /// The longest input memoized: one Keccak block less the padding byte, a single permutation.
 inline constexpr size_t MAX_SIZE = 135;
+
+#if defined(ZISK)
+using word_t = uint64_t;
+inline constexpr word_t MULT = 0x9E3779B97F4A7C15;
+// 8192 slots: subset-measured over 4096.
+inline constexpr unsigned BITS = 13;
+#else
+using word_t = uint32_t;
+inline constexpr word_t MULT = 0x9E3779B1u;
 /// Index bits: 2048 slots on the guest (352 KiB of .bss, which Airbender RAM starts zeroed); a few
 /// on the host, whose tests run VMs on several threads and should see evictions.
 #if defined(AIRBENDER)
@@ -1213,25 +1438,156 @@ inline constexpr unsigned BITS = 11;
 #else
 inline constexpr unsigned BITS = 3;
 #endif
+#endif
+
+inline constexpr size_t VALUE_WORDS = 256 / (8 * sizeof(word_t));
+inline constexpr size_t KEY_WORDS = (MAX_SIZE + sizeof(word_t) - 1) / sizeof(word_t);
 
 /// An input of 1..MAX_SIZE bytes and the number KECCAK256 pushes for it.
 struct Slot
 {
-    uint32_t size;  ///< The input size; 0 while the slot is empty (an empty input is never kept).
-    uint32_t value[8];  ///< The words of the result as a uint256.
-    uint32_t key[(MAX_SIZE + 3) / 4];  ///< The input words, the bytes past its end zero.
+    word_t size;  ///< The input size; 0 while the slot is empty (an empty input is never kept).
+    word_t value[VALUE_WORDS];  ///< The words of the result as a uint256.
+    word_t key[KEY_WORDS];  ///< The input words, the bytes past its end zero.
 };
+
+#ifdef ZISK
+static_assert(sizeof(Slot) == 176);  // u64 words: 8 + 32 + 17*8
+#endif
 
 [[nodiscard]] inline Slot* table() noexcept
 {
-#if defined(AIRBENDER)
+#if defined(AIRBENDER) || defined(ZISK)
     static Slot slots[size_t{1} << BITS];
 #else
     thread_local Slot slots[size_t{1} << BITS];
 #endif
     return slots;
 }
+
+template <typename W>
+[[nodiscard]] inline size_t index_of(const W* w, size_t n, W tail, W s) noexcept
+{
+#ifdef ZISK
+    // xor fold; full compare decides hits
+    W h = s;
+    for (size_t i = 0; i + 1 < n; ++i)
+        h ^= w[i];
+    h = (h ^ tail) * MULT;
+#else
+    W h = s;
+    for (size_t i = 0; i + 1 < n; ++i)
+        h = (h ^ w[i]) * MULT;
+    h = (h ^ tail) * MULT;
+#endif
+    return static_cast<size_t>(h >> (8 * sizeof(W) - BITS));
+}
+
+template <typename W>
+[[nodiscard]] inline bool matches(const Slot& slot, const W* w, size_t n, W tail, W s) noexcept
+{
+    if (slot.size == s) [[likely]]
+    {
+        for (size_t i = 0; i + 1 < n; ++i)
+            if (slot.key[i] != w[i]) [[unlikely]]
+                return false;
+        return slot.key[n - 1] == tail;
+    }
+    return false;
+}
+
+template <typename W>
+inline void copy_value(const Slot& slot, W* out) noexcept
+{
+    for (size_t j = 0; j < VALUE_WORDS; ++j)
+        out[j] = slot.value[j];
+}
+
+/// Hit: null. Miss: the slot to fill.
+template <typename W>
+[[nodiscard]] inline Slot* lookup_or_reserve(const W* w, size_t n, W tail, W s, W* out) noexcept
+{
+    Slot& slot = table()[index_of(w, n, tail, s)];
+    if (matches(slot, w, n, tail, s))
+    {
+        copy_value(slot, out);
+        return nullptr;
+    }
+    return &slot;
+}
+
+template <typename W>
+inline void fill(Slot& slot, const W* w, size_t n, W tail, W s, const W* value) noexcept
+{
+    slot.size = s;
+    for (size_t i = 0; i + 1 < n; ++i)
+        slot.key[i] = w[i];
+    slot.key[n - 1] = tail;
+    for (size_t j = 0; j < VALUE_WORDS; ++j)
+        slot.value[j] = value[j];
+}
+
+#if defined(ZISK)
+// Memoized KECCAK256 of 1..135 aligned bytes.
+[[gnu::noinline]] inline void refill64(uint256& out, const uint8_t* p, Slot& slot) noexcept
+{
+    const auto w = reinterpret_cast<const word_t*>(p);
+    const auto x = intx::be::load<uint256>(ethash::keccak256(p, 64));
+    out = x;
+    slot.size = 64;
+    for (int i = 0; i < 8; ++i)
+        slot.key[i] = w[i];
+    for (int j = 0; j < 4; ++j)
+        slot.value[j] = x[j];
+}
+
+[[gnu::noinline]] inline void refill(uint256& out, const uint8_t* p, Slot& slot, size_t s) noexcept
+{
+    const auto w = reinterpret_cast<const word_t*>(p);
+    const auto x = intx::be::load<uint256>(ethash::keccak256(p, s));
+    out = x;
+    const size_t n = (s + 7) / 8;
+    const unsigned tail_bits = unsigned{s & 7} * 8;
+    const word_t tail = w[n - 1] & (tail_bits != 0 ? (word_t{1} << tail_bits) - 1 : ~word_t{0});
+    fill<word_t>(slot, w, n, tail, word_t{s}, reinterpret_cast<const word_t*>(&out));
+}
+
+[[gnu::always_inline]] inline void hash(uint256& out, const uint8_t* p, size_t s) noexcept
+{
+    p = static_cast<const uint8_t*>(__builtin_assume_aligned(p, 8));
+    const auto w = reinterpret_cast<const word_t*>(p);
+    const auto o = reinterpret_cast<word_t*>(&out);
+    if (s == 64) [[likely]]
+    {
+        word_t h = 64;
+        for (int i = 0; i < 8; ++i)
+            h ^= w[i];
+        h *= MULT;
+        auto& slot = table()[h >> (8 * sizeof(word_t) - BITS)];
+        if (slot.size == 64 && slot.key[0] == w[0] && slot.key[1] == w[1] && slot.key[2] == w[2] &&
+            slot.key[3] == w[3] && slot.key[4] == w[4] && slot.key[5] == w[5] &&
+            slot.key[6] == w[6] && slot.key[7] == w[7]) [[likely]]
+        {
+            for (int j = 0; j < 4; ++j)
+                out[j] = slot.value[j];
+            return;
+        }
+        refill64(out, p, slot);
+        return;
+    }
+
+    const size_t n = (s + 7) / 8;
+    const unsigned tail_bits = unsigned{s & 7} * 8;
+    const word_t tail = w[n - 1] & (tail_bits != 0 ? (word_t{1} << tail_bits) - 1 : ~word_t{0});
+    if (Slot* const miss = lookup_or_reserve<word_t>(w, n, tail, word_t{s}, o)) [[unlikely]]
+        refill(out, p, *miss, s);
+}
+#endif
 }  // namespace keccak_memo
+#endif
+
+#ifdef EVMONE_WORD_LAYOUT
+static_assert(sizeof(keccak_memo::Slot) == 4 + 32 + 136);
 
 /// Stores the hash of the n bytes at the W pointer p, which the hash reads as bytes, in x. Out of
 /// line, to keep both conversions out of the interpreter loop.
@@ -1255,24 +1611,10 @@ struct Slot
         last = (n - 1) / 4;
         const auto tail_bits = static_cast<unsigned>(n & 3) * 8;
         last_word = w[last] & (tail_bits != 0 ? (uint32_t{1} << tail_bits) - 1 : ~uint32_t{0});
-        uint32_t h = static_cast<uint32_t>(n);
-        for (size_t i = 0; i < last; ++i)
-            h = (h ^ w[i]) * 0x9E3779B1u;
-        h = (h ^ last_word) * 0x9E3779B1u;
-        slot = &keccak_memo::table()[h >> (32 - keccak_memo::BITS)];
-        if (slot->size == n && slot->key[last] == last_word)
-        {
-            size_t i = 0;
-            while (i < last && slot->key[i] == w[i])
-                ++i;
-            if (i == last)
-            {
-                wl::word_t* const xw = reinterpret_cast<wl::word_t*>(&x);
-                for (size_t j = 0; j < 8; ++j)
-                    xw[j] = slot->value[j];
-                return;
-            }
-        }
+        slot = keccak_memo::lookup_or_reserve<wl::word_t>(
+            w, last + 1, last_word, static_cast<wl::word_t>(n), reinterpret_cast<wl::word_t*>(&x));
+        if (slot == nullptr)
+            return;
     }
 
     const auto hash = ethash::keccak256(b, n);
@@ -1285,15 +1627,9 @@ struct Slot
     x = intx::be::load<uint256>(hash);
 #endif
     if (slot != nullptr)
-    {
-        const wl::word_t* const xw = reinterpret_cast<const wl::word_t*>(&x);
-        slot->size = static_cast<uint32_t>(n);
-        for (size_t j = 0; j < 8; ++j)
-            slot->value[j] = xw[j];
-        for (size_t i = 0; i < last; ++i)
-            slot->key[i] = w[i];
-        slot->key[last] = last_word;
-    }
+        keccak_memo::fill<wl::word_t>(
+            *slot, w, last + 1, last_word, static_cast<wl::word_t>(n),
+            reinterpret_cast<const wl::word_t*>(&x));
 }
 #endif
 
@@ -1332,6 +1668,17 @@ inline Result keccak256_general(
         }
     }
 #endif
+#if defined(ZISK)
+    // Short hashes repeat within the block.
+    const auto data = s != 0 ? &state.memory[i] : nullptr;
+    if (s - 1 < keccak_memo::MAX_SIZE && (reinterpret_cast<uintptr_t>(data) & 7) == 0) [[likely]]
+    {
+        keccak_memo::hash(size, data, s);
+        return {EVMC_SUCCESS, gas_left};
+    }
+    size = intx::be::load<uint256>(ethash::keccak256(data, s));
+    return {EVMC_SUCCESS, gas_left};
+#else
 #ifdef EVMONE_WORD_LAYOUT
     keccak256_w(size, s != 0 ? &state.memory[i] : nullptr, s);
 #else
@@ -1339,6 +1686,7 @@ inline Result keccak256_general(
     size = intx::be::load<uint256>(ethash::keccak256(data, s));
 #endif
     return {EVMC_SUCCESS, gas_left};
+#endif
 }
 
 #if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
@@ -1446,7 +1794,7 @@ inline Result balance(StackTop stack, int64_t gas_left, ExecutionState& state) n
 
     if (state.rev >= EVMC_BERLIN && state.host.access_account(addr) == EVMC_ACCESS_COLD)
     {
-        if ((gas_left -= additional_cold_account_access(state.rev)) < 0)
+        if ((gas_left -= additional_cold_account_access(static_cast<evmc_revision>(state.rev))) < 0)
             return {EVMC_OUT_OF_GAS, gas_left};
     }
 
@@ -1760,7 +2108,7 @@ inline Result extcodesize(StackTop stack, int64_t gas_left, ExecutionState& stat
 
     if (state.rev >= EVMC_BERLIN && state.host.access_account(addr) == EVMC_ACCESS_COLD)
     {
-        if ((gas_left -= additional_cold_account_access(state.rev)) < 0)
+        if ((gas_left -= additional_cold_account_access(static_cast<evmc_revision>(state.rev))) < 0)
             return {EVMC_OUT_OF_GAS, gas_left};
     }
 
@@ -1785,7 +2133,7 @@ inline Result extcodecopy(StackTop stack, int64_t gas_left, ExecutionState& stat
 
     if (state.rev >= EVMC_BERLIN && state.host.access_account(addr) == EVMC_ACCESS_COLD)
     {
-        if ((gas_left -= additional_cold_account_access(state.rev)) < 0)
+        if ((gas_left -= additional_cold_account_access(static_cast<evmc_revision>(state.rev))) < 0)
             return {EVMC_OUT_OF_GAS, gas_left};
     }
 
@@ -1865,7 +2213,7 @@ inline Result extcodehash(StackTop stack, int64_t gas_left, ExecutionState& stat
 
     if (state.rev >= EVMC_BERLIN && state.host.access_account(addr) == EVMC_ACCESS_COLD)
     {
-        if ((gas_left -= additional_cold_account_access(state.rev)) < 0)
+        if ((gas_left -= additional_cold_account_access(static_cast<evmc_revision>(state.rev))) < 0)
             return {EVMC_OUT_OF_GAS, gas_left};
     }
 
@@ -1933,7 +2281,12 @@ inline void selfbalance(StackTop stack, ExecutionState& state) noexcept
         state.host.get_balance_raw(evmc::internal::as_cpp(&state.msg->recipient));
     intx::be::unsafe::load_aligned_into(*stack.end(), balance.bytes);
 #else
-    stack.push(intx::be::load<uint256>(state.host.get_balance(state.msg->recipient)));
+    // Fills the frame's node for later ops.
+    const auto balance = state.cpp_host != nullptr ?
+                             state.cpp_host->get_balance(
+                                 state.msg->recipient, state.acc_handle, &state.acc_handle) :
+                             state.host.get_balance(state.msg->recipient);
+    stack.push(intx::be::load<uint256>(balance));
 #endif
 }
 
@@ -1941,7 +2294,8 @@ inline Result mload(StackTop stack, int64_t gas_left, ExecutionState& state) noe
 {
     auto& index = stack.top();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
+#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST) || \
+    defined(ZISK)
     size_t at = 0;
     if (!check_memory32(gas_left, state.memory, index, at))
         return {EVMC_OUT_OF_GAS, gas_left};
@@ -1964,7 +2318,8 @@ inline Result mstore(StackTop stack, int64_t gas_left, ExecutionState& state) no
     const auto& index = stack.pop();
     const auto& value = stack.pop();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
+#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST) || \
+    defined(ZISK)
     // The fast path leaves a new word the store covers whole unzeroed: the store below writes
     // all 32 bytes.
     size_t at = 0;
@@ -2128,7 +2483,11 @@ inline void tload(StackTop stack, ExecutionState& state) noexcept
     intx::be::unsafe::load_aligned_into(x, value.bytes);
 #else
     const auto key = intx::be::store<evmc::bytes32>(x);
-    const auto value = state.host.get_transient_storage(state.msg->recipient, key);
+    // Fills the frame's node for later ops.
+    const auto value = state.cpp_host != nullptr ?
+                           state.cpp_host->get_transient_storage(
+                               state.msg->recipient, key, state.acc_handle, &state.acc_handle) :
+                           state.host.get_transient_storage(state.msg->recipient, key);
     x = intx::be::load<uint256>(value);
 #endif
 }
@@ -2150,7 +2509,11 @@ inline Result tstore(StackTop stack, int64_t gas_left, ExecutionState& state) no
 #else
     const auto key = intx::be::store<evmc::bytes32>(stack.pop());
     const auto value = intx::be::store<evmc::bytes32>(stack.pop());
-    state.host.set_transient_storage(state.msg->recipient, key, value);
+    if (state.cpp_host != nullptr)
+        state.cpp_host->set_transient_storage(state.msg->recipient, key, value,
+            state.acc_handle, &state.acc_handle);
+    else
+        state.host.set_transient_storage(state.msg->recipient, key, value);
 #endif
     return {EVMC_SUCCESS, gas_left};
 }
@@ -2179,7 +2542,14 @@ inline uint64_t load_partial_push_data<1>(code_iterator pos) noexcept
 template <>
 inline uint64_t load_partial_push_data<2>(code_iterator pos) noexcept
 {
+#if defined(ZISK)
+    // Barrier blocks the lhu+rev8 re-fold.
+    uint64_t hi = static_cast<uint8_t>(pos[0]);
+    asm("" : "+r"(hi));
+    return (hi << 8) | static_cast<uint8_t>(pos[1]);
+#else
     return intx::be::unsafe::load<uint16_t>(pos);
+#endif
 }
 
 template <>
@@ -2286,6 +2656,32 @@ inline code_iterator push(StackTop stack, ExecutionState& /*state*/, code_iterat
     for (size_t i = 0; i < NUM_FULL_WORDS; ++i)
     {
         r[NUM_FULL_WORDS - 1 - i] = load_be_bytes<sizeof(word_type)>(pos);
+        pos += sizeof(word_type);
+    }
+    for (size_t i = NUM_DATA_WORDS; i < 4; ++i)
+        r[i] = 0;
+    return pos;
+}
+#elif defined(ZISK)
+/// ZisK PUSH: each slot word stored once.
+template <size_t Len>
+inline code_iterator push(StackTop stack, ExecutionState& /*state*/, code_iterator pos) noexcept
+{
+    using word_type = uint256::word_type;
+    static constexpr auto NUM_FULL_WORDS = Len / sizeof(word_type);
+    static constexpr auto NUM_PARTIAL_BYTES = Len % sizeof(word_type);
+    static constexpr auto NUM_DATA_WORDS = NUM_FULL_WORDS + (NUM_PARTIAL_BYTES != 0 ? 1 : 0);
+
+    auto& r = *stack.end();
+    pos += 1;  // Skip the opcode.
+    if constexpr (NUM_PARTIAL_BYTES != 0)
+    {
+        r[NUM_FULL_WORDS] = load_partial_push_data<NUM_PARTIAL_BYTES>(pos);
+        pos += NUM_PARTIAL_BYTES;
+    }
+    for (size_t i = 0; i < NUM_FULL_WORDS; ++i)
+    {
+        r[NUM_FULL_WORDS - 1 - i] = intx::be::unsafe::load<word_type>(pos);
         pos += sizeof(word_type);
     }
     for (size_t i = NUM_DATA_WORDS; i < 4; ++i)
@@ -2560,7 +2956,7 @@ inline TermResult selfdestruct(StackTop stack, int64_t gas_left, ExecutionState&
 
     if (state.rev >= EVMC_BERLIN && state.host.access_account(beneficiary) == EVMC_ACCESS_COLD)
     {
-        if ((gas_left -= cold_account_access(state.rev)) < 0)
+        if ((gas_left -= cold_account_access(static_cast<evmc_revision>(state.rev))) < 0)
             return {EVMC_OUT_OF_GAS, gas_left};
     }
 

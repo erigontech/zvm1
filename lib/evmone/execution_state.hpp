@@ -235,7 +235,13 @@ public:
     /// otherwise): SLOAD and SSTORE call its fused virtuals directly instead of several C callbacks,
     /// and CALL and CREATE receive its evmc::Result without the C round trip.
     evmc::Host* cpp_host = nullptr;
+    /// Recipient's host account node; seeded by reset().
+    void* acc_handle = nullptr;
+#if defined(ZISK)
+    int64_t rev = 0;  // 4-byte loads cost 122 on ZisK.
+#else
     evmc_revision rev = {};
+#endif
 #ifdef EVMONE_WORD_LAYOUT
     wl::ReturnData return_data;
     /// The init code of the frame's CREATE in byte order, for as long as the call that runs it.
@@ -247,7 +253,11 @@ public:
     /// Reference to original EVM code.
     bytes_view original_code;
 
+#if defined(ZISK)
+    int64_t status = EVMC_SUCCESS;
+#else
     evmc_status_code status = EVMC_SUCCESS;
+#endif
     size_t output_offset = 0;
     size_t output_size = 0;
 
@@ -297,6 +307,7 @@ public:
         cd_lim = calldata_limit(message);
         host = {host_interface, host_ctx};
         cpp_host = cpp_host_of(host_interface, host_ctx);
+        acc_handle = cpp_host != nullptr ? cpp_host->take_frame_acc() : nullptr;
         rev = revision;
         return_data.clear();
         original_code = _code;
@@ -341,7 +352,8 @@ public:
 /// The result is returned as the evmc::Result the host hands to the calling frame: built in the
 /// caller's return slot, it reaches call_impl with no release_raw() copy and no re-wrap. The C
 /// entry points release it.
-inline evmc::Result make_execution_result(ExecutionState& state, int64_t gas_left) noexcept
+inline evmc::Result make_execution_result(
+    ExecutionState& state, int64_t gas_left, [[maybe_unused]] bool allow_borrow = false) noexcept
 {
     if (state.rev >= EVMC_AMSTERDAM && state.status != EVMC_SUCCESS)
     {
@@ -359,7 +371,7 @@ inline evmc::Result make_execution_result(ExecutionState& state, int64_t gas_lef
     assert(state.output_size != 0 || state.output_offset == 0);
 #ifdef EVMONE_WORD_LAYOUT
     // One named result on every path, so that it is constructed in the return slot (NRVO).
-    evmc::Result result{state.status, gas_left, gas_refund, state.state_gas};
+    evmc::Result result{static_cast<evmc_status_code>(state.status), gas_left, gas_refund, state.state_gas};
     if (state.output_size != 0)
     {
         // The output leaves the frame in the layout its consumer reads: the W data of phase 0 for
@@ -390,7 +402,17 @@ inline evmc::Result make_execution_result(ExecutionState& state, int64_t gas_lef
     }
     return result;
 #else
-    return evmc::Result{state.status, gas_left, gas_refund,
+    // Borrowed; parent consumes before frame reuse.
+    if (allow_borrow && state.msg->depth != 0 && state.output_size != 0)
+    {
+        evmc::Result result{static_cast<evmc_status_code>(state.status), gas_left, gas_refund,
+            state.state_gas};
+        auto& raw = result.raw();
+        raw.output_data = &state.memory[state.output_offset];
+        raw.output_size = state.output_size;
+        return result;
+    }
+    return evmc::Result{static_cast<evmc_status_code>(state.status), gas_left, gas_refund,
         state.output_size != 0 ? &state.memory[state.output_offset] : nullptr, state.output_size,
         state.state_gas};
 #endif

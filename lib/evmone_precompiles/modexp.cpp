@@ -12,6 +12,8 @@
 
 #ifdef SP1
 #include <sp1_syscalls.hpp>
+#elif defined(ZISK) || defined(EVMONE_ZISK_MODEL_TEST)
+#include <zisk_precompiles.hpp>
 #endif
 
 using namespace intx;
@@ -271,6 +273,12 @@ public:
 
     /// Returns true for the exponent of zero.
     [[nodiscard]] bool empty() const noexcept { return bytes_.empty(); }
+
+    /// Big-endian significant bytes.
+    [[nodiscard]] const uint8_t* data() const noexcept { return bytes_.data(); }
+
+    /// Significant bytes; must not be empty.
+    [[nodiscard]] size_t size() const noexcept { return bytes_.size(); }
 
     /// The number of significant bits of the exponent. Must not be empty.
     [[nodiscard]] size_t bit_width() const noexcept
@@ -673,6 +681,152 @@ void modexp_sp1(std::span<const uint8_t> base_bytes, std::span<const uint8_t> ex
     const auto offset = 32 - mod_bytes.size();
     std::copy_n(&tmp[offset], mod_bytes.size(), output);
 }
+#elif defined(ZISK) || defined(EVMONE_ZISK_MODEL_TEST)
+void modexp_zisk(std::span<const uint8_t> base_bytes, const Exponent& exp,
+    std::span<const uint8_t> mod_bytes, uint8_t* output) noexcept
+{
+    auto load_u256 = [](std::span<const uint8_t> data) noexcept -> uint256 {
+        uint8_t tmp[32]{};
+        std::ranges::copy(data, &tmp[32 - data.size()]);
+        return intx::be::load<uint256>(tmp);
+    };
+
+    uint8_t out[32]{};
+
+    const auto base = load_u256(base_bytes);
+    const auto mod = load_u256(mod_bytes);
+
+    // Params set once; each call is bare.
+    const uint64_t* m = &mod[0];
+    const uint64_t* z = &zisk::kZero256[0];
+
+    uint256 r[2]{};
+    uint256 t[16];
+    int p = 0;
+
+    if (mod > 1) [[likely]]
+    {
+        if (exp.empty())
+            r[0] = 1;
+        else
+        {
+            const size_t bw = exp.bit_width();
+
+            // Below 57 bits the table costs more.
+            if (bw >= 57)
+            {
+                zisk::ArithModParams pt{&base[0], &zisk::kOne256[0], z, m, &t[1][0]};
+                zisk::csrs<0x802>(&pt);
+                for (unsigned k = 2; k < 16; ++k)
+                {
+                    pt.a = &t[k - 1][0];
+                    pt.b = &base[0];
+                    pt.d = &t[k][0];
+                    zisk::csrs<0x802>(&pt);
+                }
+
+                const uint8_t* e = exp.data();
+                const size_t n = exp.size();
+                const size_t D = (bw + 3) / 4;
+                const auto nib = [&](size_t d) noexcept {
+#if defined(__riscv)
+                    return (e[n - 1 - (d >> 1)] >> (4 * (d & 1))) & 15u;
+#else
+                    // host builds keep -Wsign-conversion quiet
+                    return (static_cast<unsigned>(e[n - 1 - (d >> 1)]) >> (4 * (d & 1))) & 15u;
+#endif
+                };
+
+                // [0,1] square, [2,3] multiply, by parity.
+                zisk::ArithModParams P[4] = {
+                    {&r[0][0], &r[0][0], z, m, &r[1][0]},
+                    {&r[1][0], &r[1][0], z, m, &r[0][0]},
+                    {&r[0][0], &t[0][0], z, m, &r[1][0]},
+                    {&r[1][0], &t[0][0], z, m, &r[0][0]},
+                };
+                static_assert(sizeof(zisk::ArithModParams) == 40);
+
+                // Pre-rolled digits; exponents >256 bits keep nib().
+                uint8_t nb[64];
+                const bool tabled = D <= 64;
+                if (tabled)
+                {
+                    size_t j = 0;
+                    for (const uint8_t* bp = e + n; j + 1 < D;)
+                    {
+                        const uint8_t byte = *--bp;
+                        nb[j++] = byte & 15;
+                        if (j + 1 < D)
+                            nb[j++] = byte >> 4;
+                    }
+                }
+
+                const auto sq = [&]() noexcept {
+                    zisk::csrs<0x802>(&P[p]);
+                    p ^= 1;
+                };
+                const auto mul = [&](unsigned g) noexcept {
+                    auto* pm = &P[2 + p];  // .a/.d already match r[p]
+                    pm->b = &t[g][0];
+                    zisk::csrs<0x802>(pm);
+                    p ^= 1;
+                };
+
+                P[0].a = P[0].b = &t[nib(D - 1)][0];
+                sq();
+                P[0].a = P[0].b = &r[0][0];
+                sq();
+                sq();
+                sq();
+                if (const unsigned g = nib(D - 2))
+                    mul(g);
+                for (size_t d = D - 2; d != 0; --d)
+                {
+                    sq();
+                    sq();
+                    sq();
+                    sq();
+                    if (const unsigned g = tabled ? nb[d - 1] : nib(d - 1))
+                        mul(g);
+                }
+            }
+            else
+            {
+                zisk::ArithModParams pr{&base[0], &zisk::kOne256[0], z, m, &r[0][0]};
+                zisk::csrs<0x802>(&pr);
+
+                zisk::ArithModParams psq[2] = {
+                    {&r[0][0], &r[0][0], z, m, &r[1][0]},
+                    {&r[1][0], &r[1][0], z, m, &r[0][0]},
+                };
+                zisk::ArithModParams pmul{&r[0][0], &base[0], z, m, &r[1][0]};
+                const uint8_t* e = exp.data();
+                const size_t n = exp.size();
+
+                for (size_t i = bw - 1; i != 0;)
+                {
+                    const uint8_t byte = e[n - 1 - ((i - 1) >> 3)];
+                    for (uint8_t mask = uint8_t{1} << ((i - 1) & 7); mask != 0; mask >>= 1)
+                    {
+                        zisk::csrs<0x802>(&psq[p]);
+                        p ^= 1;
+                        if ((byte & mask) != 0)
+                        {
+                            pmul.a = &r[p][0];
+                            pmul.d = &r[p ^ 1][0];
+                            zisk::csrs<0x802>(&pmul);
+                            p ^= 1;
+                        }
+                        --i;
+                    }
+                }
+            }
+        }
+    }
+
+    intx::be::store(out, r[p]);
+    std::copy_n(&out[32 - mod_bytes.size()], mod_bytes.size(), output);
+}
 #endif
 }  // namespace
 
@@ -685,6 +839,12 @@ void modexp(std::span<const uint8_t> base_bytes, std::span<const uint8_t> exp_by
     if (std::max(mod_bytes.size(), base_bytes.size()) <= 32)
     {
         modexp_sp1(base_bytes, exp_bytes, mod_bytes, output);
+        return;
+    }
+#elif defined(ZISK) || defined(EVMONE_ZISK_MODEL_TEST)
+    if (std::max(mod_bytes.size(), base_bytes.size()) <= 32)
+    {
+        modexp_zisk(base_bytes, exp, mod_bytes, output);
         return;
     }
 #endif

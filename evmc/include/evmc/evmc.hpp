@@ -493,7 +493,8 @@ public:
     virtual ~HostInterface() noexcept = default;
 
     /// @copydoc evmc_host_interface::account_exists
-    virtual bool account_exists(const address& addr) const noexcept = 0;
+    /// @p acc_in skips the host's address lookup when it holds the account node.
+    virtual bool account_exists(const address& addr, void* acc_in = nullptr) const noexcept = 0;
 
     /// @copydoc evmc_host_interface::get_storage
     virtual bytes32 get_storage(const address& addr, const bytes32& key) const noexcept = 0;
@@ -504,7 +505,9 @@ public:
                                             const bytes32& value) noexcept = 0;
 
     /// @copydoc evmc_host_interface::get_balance
-    virtual uint256be get_balance(const address& addr) const noexcept = 0;
+    /// @p acc_in/@p acc_out: as in sload().
+    virtual uint256be get_balance(const address& addr, void* acc_in = nullptr,
+        void** acc_out = nullptr) const noexcept = 0;
 
     /// @copydoc evmc_host_interface::get_nonce
     virtual uint64_t get_nonce(const address& addr) const noexcept = 0;
@@ -516,16 +519,24 @@ public:
     virtual bytes32 get_code_hash(const address& addr) const noexcept = 0;
 
     /// @copydoc evmc_host_interface::copy_code
+    /// @p acc_in skips the host's address lookup when it holds the account node.
     virtual size_t copy_code(const address& addr,
                              size_t code_offset,
                              uint8_t* buffer_data,
-                             size_t buffer_size) const noexcept = 0;
+                             size_t buffer_size,
+                             void* acc_in = nullptr) const noexcept = 0;
 
     /// @copydoc evmc_host_interface::selfdestruct
     virtual bool selfdestruct(const address& addr, const address& beneficiary) noexcept = 0;
 
     /// @copydoc evmc_host_interface::call
-    virtual Result call(const evmc_message& msg) noexcept = 0;
+    /// @p acc_* skip address lookups when the host holds those account nodes.
+    virtual Result call(const evmc_message& msg,
+                        void* acc_recipient = nullptr,
+                        void* acc_code = nullptr,
+                        void* acc_sender = nullptr,
+                        bool value_checked = false,
+                        bool value_nonzero = false) noexcept = 0;
 
     /// @copydoc evmc_host_interface::get_tx_context
     virtual evmc_tx_context get_tx_context() const noexcept = 0;
@@ -541,7 +552,9 @@ public:
                           size_t num_topics) noexcept = 0;
 
     /// @copydoc evmc_host_interface::access_account
-    virtual evmc_access_status access_account(const address& addr) noexcept = 0;
+    /// @p acc_out receives the host's account node for @p addr; pass it back as @p acc_in.
+    virtual evmc_access_status access_account(
+        const address& addr, void** acc_out = nullptr) noexcept = 0;
 
     /// @copydoc evmc_host_interface::access_storage
     virtual evmc_access_status access_storage(const address& addr, const bytes32& key) noexcept = 0;
@@ -550,11 +563,14 @@ public:
     /// was cold, then get_storage(). Returns null on out of gas, before the value is read, and
     /// otherwise a pointer to the value, which is either @p buffer or owned by the host. The
     /// pointer is valid until the next call into the host.
+    /// @p acc_in/@p acc_out cache the host account node.
     virtual const evmc_bytes32* sload(const address& addr,
                                       const bytes32& key,
                                       int64_t cold_cost,
                                       int64_t& gas_left,
-                                      evmc_bytes32& buffer) noexcept
+                                      evmc_bytes32& buffer,
+                                      void* acc_in = nullptr,
+                                      void** acc_out = nullptr) noexcept
     {
         if (access_storage(addr, key) == EVMC_ACCESS_COLD && (gas_left -= cold_cost) < 0)
             return nullptr;
@@ -563,24 +579,35 @@ public:
     }
 
     /// SSTORE's host work in one call: access_storage() (its result in @p access), then
-    /// set_storage().
+    /// set_storage(). @p acc_in/@p acc_out: as in sload().
     virtual evmc_storage_status sstore(const address& addr,
                                        const bytes32& key,
                                        const bytes32& value,
-                                       evmc_access_status& access) noexcept
+                                       evmc_access_status& access,
+                                       void* acc_in = nullptr,
+                                       void** acc_out = nullptr) noexcept
     {
         access = access_storage(addr, key);
         return set_storage(addr, key, value);
     }
 
     /// @copydoc evmc_host_interface::get_transient_storage
+    /// @p acc_in/@p acc_out: as in sload().
     virtual bytes32 get_transient_storage(const address& addr,
-                                          const bytes32& key) const noexcept = 0;
+                                          const bytes32& key,
+                                          void* acc_in = nullptr,
+                                          void** acc_out = nullptr) const noexcept = 0;
 
     /// @copydoc evmc_host_interface::set_transient_storage
+    /// @p acc_in/@p acc_out: as in sload().
     virtual void set_transient_storage(const address& addr,
                                        const bytes32& key,
-                                       const bytes32& value) noexcept = 0;
+                                       const bytes32& value,
+                                       void* acc_in = nullptr,
+                                       void** acc_out = nullptr) noexcept = 0;
+
+    /// Recipient node for the frame's reset().
+    virtual void* take_frame_acc() noexcept { return nullptr; }
 };
 
 
@@ -603,7 +630,7 @@ public:
       : host{&interface}, context{ctx}
     {}
 
-    bool account_exists(const address& address) const noexcept final
+    bool account_exists(const address& address, void* /*acc_in*/ = nullptr) const noexcept final
     {
         return host->account_exists(context, &address);
     }
@@ -620,7 +647,8 @@ public:
         return host->set_storage(context, &address, &key, &value);
     }
 
-    uint256be get_balance(const address& address) const noexcept final
+    uint256be get_balance(const address& address, void* /*acc_in*/ = nullptr,
+        void** /*acc_out*/ = nullptr) const noexcept final
     {
         return host->get_balance(context, &address);
     }
@@ -649,7 +677,8 @@ public:
     size_t copy_code(const address& address,
                      size_t code_offset,
                      uint8_t* buffer_data,
-                     size_t buffer_size) const noexcept final
+                     size_t buffer_size,
+                     void* /*acc_in*/ = nullptr) const noexcept final
     {
         return host->copy_code(context, &address, code_offset, buffer_data, buffer_size);
     }
@@ -659,7 +688,9 @@ public:
         return host->selfdestruct(context, &addr, &beneficiary);
     }
 
-    Result call(const evmc_message& message) noexcept final
+    Result call(const evmc_message& message, void* /*acc_recipient*/ = nullptr,
+        void* /*acc_code*/ = nullptr, void* /*acc_sender*/ = nullptr,
+        bool /*value_checked*/ = false, bool /*value_nonzero*/ = false) noexcept final
     {
         return Result{host->call(context, &message)};
     }
@@ -681,7 +712,8 @@ public:
         host->emit_log(context, &addr, data, data_size, topics, topics_count);
     }
 
-    evmc_access_status access_account(const address& address) noexcept final
+    evmc_access_status access_account(
+        const address& address, void** /*acc_out*/ = nullptr) noexcept final
     {
         return host->access_account(context, &address);
     }
@@ -691,7 +723,8 @@ public:
         return host->access_storage(context, &address, &key);
     }
 
-    bytes32 get_transient_storage(const address& address, const bytes32& key) const noexcept final
+    bytes32 get_transient_storage(const address& address, const bytes32& key,
+        void* /*acc_in*/ = nullptr, void** /*acc_out*/ = nullptr) const noexcept final
     {
         return host->get_transient_storage(context, &address, &key);
     }
@@ -706,7 +739,9 @@ public:
 
     void set_transient_storage(const address& address,
                                const bytes32& key,
-                               const bytes32& value) noexcept final
+                               const bytes32& value,
+                               void* /*acc_in*/ = nullptr,
+                               void** /*acc_out*/ = nullptr) noexcept final
     {
         host->set_transient_storage(context, &address, &key, &value);
     }
@@ -1022,7 +1057,7 @@ struct hash<evmc::address>
     /// Hash operator using FNV1a-based folding.
     constexpr size_t operator()(const evmc::address& s) const noexcept
     {
-#if defined(AIRBENDER)
+#if defined(AIRBENDER) || defined(ZISK)
         // Use the last uint32_t word directly: keccak-derived addresses have full entropy in any
         // 32-bit slice, and small ones (precompiles, system contracts) differ in their low bytes.
         // Saves 4 loads + 5 multiplies.
@@ -1053,7 +1088,11 @@ struct hash<evmc::bytes32>
     /// Hash operator using FNV1a-based folding.
     constexpr size_t operator()(const evmc::bytes32& s) const noexcept
     {
-#if defined(AIRBENDER)
+#if defined(ZISK)
+        // One 8-byte load; buckets need only spread.
+        typedef uint64_t __attribute__((may_alias)) W;
+        return *reinterpret_cast<const W*>(&s.bytes[24]);
+#elif defined(AIRBENDER)
         // Use the last uint32_t word directly: keccak outputs have full entropy in any 32-bit
         // slice, and small storage keys (slots 0, 1, 2, ...) differ in their low bytes, which
         // the first word would map to a single bucket. Saves 7 loads + 8 multiplies per lookup.

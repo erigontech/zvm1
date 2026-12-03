@@ -108,7 +108,8 @@ Result sload(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
     auto& x = stack.top();
     // The conversion writes all 32 bytes, so the key needs no zero-initialization. Words of
     // zero are skipped on rv32: most keys and values have few significant words.
-    alignas(4) evmc_bytes32 key;
+    // natural alignment suffices for rv32 store_aligned
+    evmc_bytes32 key;
 #if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     intx::be::unsafe::store_aligned(key.bytes, x);
 #else
@@ -122,8 +123,9 @@ Result sload(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
         // One host call warms the slot, charges the cold access and returns the value: the slot
         // is looked up once. Out of gas returns before the value is read.
         evmc_bytes32 buffer;
-        const auto* value = state.cpp_host->sload(
-            recipient, evmc::internal::as_cpp(&key), ADDITIONAL_COLD_STORAGE_ACCESS, gas_left, buffer);
+        const auto* value = state.cpp_host->sload(recipient, evmc::internal::as_cpp(&key),
+            ADDITIONAL_COLD_STORAGE_ACCESS, gas_left, buffer, state.acc_handle,
+            &state.acc_handle);
         if (value == nullptr)
             return {EVMC_OUT_OF_GAS, gas_left};
         // Convert at once: the pointer may refer to host state that the next host call changes.
@@ -159,8 +161,8 @@ Result sstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
     if (state.rev >= EVMC_ISTANBUL && gas_left <= CALL_STIPEND)
         return {EVMC_OUT_OF_GAS, gas_left};
 
-    alignas(4) evmc_bytes32 key;
-    alignas(4) evmc_bytes32 value;
+    evmc_bytes32 key;
+    evmc_bytes32 value;
 #if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     intx::be::unsafe::store_aligned(key.bytes, stack.pop());
     intx::be::unsafe::store_aligned(value.bytes, stack.pop());
@@ -175,9 +177,9 @@ Result sstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
     if (state.rev >= EVMC_BERLIN && state.cpp_host != nullptr)
     {
         evmc_access_status access;
-        status = state.cpp_host->sstore(
-            recipient, evmc::internal::as_cpp(&key), evmc::internal::as_cpp(&value), access);
-        gas_cost_cold = access == EVMC_ACCESS_COLD ? STORAGE_COST_SPEC[state.rev].cold : 0;
+        status = state.cpp_host->sstore(recipient, evmc::internal::as_cpp(&key),
+            evmc::internal::as_cpp(&value), access, state.acc_handle, &state.acc_handle);
+        gas_cost_cold = access == EVMC_ACCESS_COLD ? STORAGE_COST_SPEC[static_cast<evmc_revision>(state.rev)].cold : 0;
     }
     else
     {
@@ -185,13 +187,13 @@ Result sstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
             (state.rev >= EVMC_BERLIN &&
                 state.host.access_storage(recipient, evmc::internal::as_cpp(&key)) ==
                     EVMC_ACCESS_COLD) ?
-                STORAGE_COST_SPEC[state.rev].cold :
+                STORAGE_COST_SPEC[static_cast<evmc_revision>(state.rev)].cold :
                 0;
         status = state.host.set_storage(
             recipient, evmc::internal::as_cpp(&key), evmc::internal::as_cpp(&value));
     }
 
-    const auto [gas_cost_warm, gas_refund] = SSTORE_COSTS[state.rev][status];
+    const auto [gas_cost_warm, gas_refund] = SSTORE_COSTS[static_cast<evmc_revision>(state.rev)][status];
     const auto gas_cost = gas_cost_warm + gas_cost_cold;
 
     if ((gas_left -= gas_cost) < 0)
