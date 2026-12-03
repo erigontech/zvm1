@@ -106,11 +106,8 @@ inline evmc_status_code check_requirements(const CostTable& cost_table, int64_t&
         !instr::has_const_gas_cost(Op) || instr::gas_costs[EVMC_FRONTIER][Op] != instr::undefined,
         "undefined instructions must not be handled by check_requirements()");
 
-    static_assert(
-        !instr::has_const_gas_cost(Op) || instr::gas_costs[EVMC_FRONTIER][Op] != instr::undefined,
-        "undefined instructions must not be handled by check_requirements()");
-
-    auto gas_cost = DISPATCH_GAS_COST<Op>;  // Init assuming const cost.
+    // NOLINTNEXTLINE(misc-const-correctness): assigned in if constexpr (llvm/llvm-project#58778).
+    auto gas_cost = int64_t{DISPATCH_GAS_COST<Op>};  // Init assuming const cost.
     if constexpr (!instr::has_const_gas_cost(Op))
     {
         gas_cost = cost_table[Op];  // If not, load the cost from the current revision cost table.
@@ -185,7 +182,7 @@ struct JumpBase
 [[gnu::always_inline]] inline JumpBase jump_base(
     const uint8_t* code, const ExecutionState& state) noexcept
 {
-    return {code + 1, state.analysis.baseline->jumpdest_map()};
+    return {code + 1, state.baseline_analysis->jumpdest_map()};
 }
 
 /// The position after the landing JUMPDEST at dst, a JUMPDEST checked with jb.map.
@@ -402,7 +399,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(pos.code_it[1]);
         asm("" : "+r"(dst));
         dst = dst << 8 | pos.code_it[2];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = landing(jb, dst);
@@ -426,7 +423,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(pos.code_it[1]);
         asm("" : "+r"(dst));
         dst = dst << 8 | pos.code_it[2];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = landing(jb, dst);
@@ -484,7 +481,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(pos.code_it[2]);
         asm("" : "+r"(dst));  // See fused_push2_jump().
         dst = dst << 8 | pos.code_it[3];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest(dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = skip_landing_jumpdest(&analysis.code()[dst], gas, state);
@@ -563,7 +560,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(pos.code_it[2]);
         asm("" : "+r"(dst));
         dst = dst << 8 | pos.code_it[3];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = landing(jb, dst);
@@ -620,7 +617,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(c[8]);
         asm("" : "+r"(dst));
         dst = dst << 8 | c[9];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest(dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = skip_landing_jumpdest(&analysis.code()[dst], gas, state);
@@ -668,7 +665,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(c[8]);
         asm("" : "+r"(dst));
         dst = dst << 8 | c[9];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = landing(jb, dst);
@@ -714,7 +711,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(c[3]);
         asm("" : "+r"(dst));
         dst = dst << 8 | c[4];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest(dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = skip_landing_jumpdest(&analysis.code()[dst], gas, state);
@@ -757,7 +754,7 @@ template <Opcode Op>
         auto dst = static_cast<uint32_t>(c[3]);
         asm("" : "+r"(dst));
         dst = dst << 8 | c[4];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY(!analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
         pos.code_it = landing(jb, dst);
@@ -1049,7 +1046,7 @@ template <Opcode Op>
     auto dst = size_t{imm[0]};
     asm("" : "+r"(dst));
     dst = dst << 8 | imm[1];
-    const auto& analysis = *state.analysis.baseline;
+    const auto& analysis = *state.baseline_analysis;
     if (INTX_UNLIKELY(!analysis.check_jumpdest(dst)))
     {
         state.status = EVMC_BAD_JUMP_DESTINATION;
@@ -1305,7 +1302,7 @@ template <Opcode Op, bool TracingEnabled>
         {
             const word32* const w = reinterpret_cast<const word32*>(pos.stack_end - 1);
             const uint32_t dst = w[0];
-            const auto& analysis = *state.analysis.baseline;
+            const auto& analysis = *state.baseline_analysis;
             if (INTX_UNLIKELY((w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0 ||
                               !analysis.check_jumpdest_in(jb.map, dst)))
             {
@@ -1399,7 +1396,7 @@ int64_t dispatch(const CostTable& cost_table, ExecutionState& state, int64_t gas
         {
             const auto offset = static_cast<uint32_t>(position.code_it - code);
             const auto stack_height = static_cast<int>(position.stack_end - stack_bottom);
-            if (offset < state.original_code.size())  // Skip STOP from code padding.
+            if (offset < state.code.size())  // Skip STOP from code padding.
             {
                 tracer->notify_instruction_start(
                     offset, position.stack_end - 1, stack_height, gas, state);
@@ -1791,7 +1788,7 @@ template <Opcode Op>
             return fail(EVMC_OUT_OF_GAS);
         const word32* const w = reinterpret_cast<const word32*>(s - 2);
         const uint32_t dst = w[0];
-        const auto& analysis = *state.analysis.baseline;
+        const auto& analysis = *state.baseline_analysis;
         if (INTX_UNLIKELY((w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0 ||
                           !analysis.check_jumpdest_in(jb.map, dst)))
             return fail(EVMC_BAD_JUMP_DESTINATION);
@@ -2106,7 +2103,7 @@ evmc::Result execute(VM& vm, const evmc_host_interface& host, evmc_host_context*
     auto& state = vm.get_execution_state(static_cast<size_t>(msg.depth));
     state.reset(msg, rev, host, ctx, code);
 
-    state.analysis.baseline = &analysis;  // Assign code analysis for instruction implementations.
+    state.baseline_analysis = &analysis;  // The jumps check their destinations through it.
 
     const auto& cost_table = get_baseline_cost_table(state.rev);
 

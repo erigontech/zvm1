@@ -111,11 +111,18 @@ constexpr UintT compute_mont_mod_inv_full(const UintT& mod) noexcept
 }
 #endif
 
+/// Computes a⋅b + t + c, which always fits in 128 bits. Returns {high word, low word}.
 constexpr std::pair<uint64_t, uint64_t> addmul(
     uint64_t t, uint64_t a, uint64_t b, uint64_t c) noexcept
 {
-    const auto p = intx::umul(a, b) + t + c;
+    // TODO(GCC): The intx::uint128 sum is kept in a stack slot.
+#if INTX_HAS_BUILTIN_INT128 && !defined(__clang__)
+    const auto p = intx::builtin_uint128{a} * b + t + c;
+    return {static_cast<uint64_t>(p >> 64), static_cast<uint64_t>(p)};
+#else
+    const auto p = intx::mac(t, a, b, c);
     return {p[1], p[0]};
+#endif
 }
 
 /// Performs a modular addition. Requires x < mod and y < mod.
@@ -140,405 +147,318 @@ constexpr UintT modsub(const UintT& x, const UintT& y, const UintT& mod) noexcep
     return (d.carry) ? s : d.value;
 }
 
-/// Computes scale⋅x⁻¹ % mod, i.e. the modular inverse of x scaled by the given factor.
-/// Returns 0 for non-invertible x (including x == 0).
-/// Requires an odd mod not less than 3, and both x and scale less than mod.
-///
-/// The scale is the initial value of the Bézout coefficient u and the algorithm is linear in it,
-/// so any factor can be folded into the result for free.
-template <typename UintT>
-constexpr UintT modinv_scaled(const UintT& x, const UintT& scale, const UintT& mod) noexcept
+// The safegcd values are signed integers, shifted and masked in two's complement (C++20).
+// NOLINTBEGIN(*-signed-bitwise)
+
+/// The helpers of modinv_scaled().
+/// Its comments describe the algorithm and cite the paper that the § numbers refer to.
+namespace safegcd
 {
-    assert((mod & 1) == 1);
-    assert(mod >= 3);
-    assert(x < mod);
-    assert(scale < mod);  // Otherwise the first modsub() below gets a non-reduced operand.
+using intx::int128;
+using intx::smul;
 
-    // Precompute inverse of 2 modulo mod: inv2 * 2 % mod == 1.
-    // The 1/2 is inexact division that can be fixed by adding "0" to the numerator
-    // and making it even: (mod + 1) / 2. To avoid potential overflow of (1 + mod)
-    // we rewrite it further to (mod - 1 + 2) / 2 = (mod - 1) / 2 + 1 = ⌊mod / 2⌋ + 1.
-    const auto inv2 = (mod >> 1) + 1;
+/// The number of divsteps in a batch, which is also the number of bits of a limb.
+constexpr int BATCH = 62;
 
-    // Use extended binary Euclidean algorithm. This evolves variables a and b until a is 0.
-    // Then GCD(x, mod) is in b. If GCD(x, mod) == 1 then the inversion exists and is in v.
-    // This follows the classic algorithm (Algorithm 1) presented in
-    // "Optimized Binary GCD for Modular Inversion".
-    // https://eprint.iacr.org/2020/972.pdf#algorithm.1
-    // TODO: The same paper has additional optimizations that could be applied.
-    UintT a = x;
-    UintT b = mod;
-    UintT u = scale;
-    UintT v = 0;
+constexpr uint64_t LIMB_MASK = (uint64_t{1} << BATCH) - 1;
 
-    while (a != 0)
-    {
-        if ((a & 1) != 0)
-        {
-            // if a is odd, update it to a - b.
-            if (const auto [d, less] = subc(a, b); less)
-            {
-                // swap a and b in case a < b.
-                b = a;
-                a = -d;
+/// A signed integer in limbs of 62 bits, the least significant first. All limbs but the top one
+/// are in [0, 2⁶²).
+template <size_t N>
+using Limbs = std::array<int64_t, N>;
 
-                using namespace std;
-                swap(u, v);
-            }
-            else
-            {
-                a = d;
-            }
-            u = modsub(u, v, mod);
-        }
-
-        // Compute a / 2 % mod, a is even so division is exact and can be computed as ⌊a / 2⌋.
-        a >>= 1;
-
-        // Compute u / 2 % mod. If u is even, this can be computed as ⌊u / 2⌋.
-        // Otherwise, (u - 1 + 1) / 2 = ⌊u / 2⌋ + (1 / 2 % mod).
-        const auto u_odd = (u & 1) != 0;
-        u >>= 1;
-        if (u_odd)
-            u += inv2;  // if u is odd, add back ½ % mod.
-    }
-
-    if (b != 1) [[unlikely]]
-        v = 0;  // not invertible
-    return v;
-}
-
-#if defined(__SIZEOF_INT128__)
-namespace detail
+/// The transition matrix of a batch of divsteps scaled by 2⁶² (§12.1):
+/// [u v; q r]⋅[f, g] = 2⁶²⋅[f', g'] for the f' and g' after the batch.
+/// The row sums |u| + |v| and |q| + |r| are at most 2⁶².
+struct TransitionMatrix
 {
-/// Modular inversion for 256-bit odd moduli using the safegcd (divsteps) algorithm.
-/// Ported from libsecp256k1's modinv64_var:
-/// Copyright (c) 2020 Peter Dettman, MIT license,
-/// https://github.com/bitcoin-core/secp256k1/blob/master/src/modinv64_impl.h
-/// Inputs here are public (signatures, precompile operands), so variable time is fine; it
-/// also measures faster than the branchless 59-step variant on SP1.
-
-/// Signed 62-bit limb representation: value = sum(v[i]*2^(62*i)).
-struct Signed62
-{
-    int64_t v[5];
+    int64_t u;
+    int64_t v;
+    int64_t q;
+    int64_t r;
 };
 
-/// Transition matrix of 62 divsteps: [u v; q r], determinant 2^62.
-struct Trans2x2
+/// Counts the trailing zero bits of x, which is not 0.
+constexpr int ctz(uint64_t x) noexcept
 {
-    int64_t u, v, q, r;
-};
-
-inline constexpr int64_t M62 = static_cast<int64_t>(UINT64_MAX >> 2);
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"  // __int128 is a GNU extension.
-using int128 = __int128;
-#pragma GCC diagnostic pop
-
-constexpr Signed62 to_signed62(const intx::uint256& a) noexcept
-{
-    return {{static_cast<int64_t>(a[0] & static_cast<uint64_t>(M62)),
-        static_cast<int64_t>(((a[0] >> 62) | (a[1] << 2)) & static_cast<uint64_t>(M62)),
-        static_cast<int64_t>(((a[1] >> 60) | (a[2] << 4)) & static_cast<uint64_t>(M62)),
-        static_cast<int64_t>(((a[2] >> 58) | (a[3] << 6)) & static_cast<uint64_t>(M62)),
-        static_cast<int64_t>(a[3] >> 56)}};
-}
-
-/// Valid only for the normalized form (all limbs in [0, 2^62)).
-constexpr intx::uint256 from_signed62(const Signed62& a) noexcept
-{
-    return intx::uint256{static_cast<uint64_t>(a.v[0])} |
-           (intx::uint256{static_cast<uint64_t>(a.v[1])} << 62) |
-           (intx::uint256{static_cast<uint64_t>(a.v[2])} << 124) |
-           (intx::uint256{static_cast<uint64_t>(a.v[3])} << 186) |
-           (intx::uint256{static_cast<uint64_t>(a.v[4])} << 248);
-}
-
-/// Branchless count-trailing-zeros via De Bruijn multiplication: rv64im has no ctz
-/// instruction and std::countr_zero lowers to a libgcc call. x must be non-zero.
-constexpr int ctz64(uint64_t x) noexcept
-{
-    constexpr uint64_t deb = 0x022FDD63CC95386Dull;
-    constexpr uint8_t tab[64] = {0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 28, 62, 5,
-        39, 46, 44, 42, 22, 9, 24, 35, 59, 56, 49, 18, 29, 11, 63, 52, 6, 26, 37, 40, 33, 47, 61,
-        45, 43, 21, 23, 58, 17, 10, 51, 25, 36, 32, 60, 20, 57, 16, 50, 31, 19, 15, 30, 14, 13,
+#if defined(__riscv) && !defined(__riscv_zbb)
+    // Without Zbb, std::countr_zero() is a call to libgcc's __ctzdi2. Look the position of the
+    // lowest set bit up by a De Bruijn multiplication instead.
+    constexpr uint64_t DE_BRUIJN = 0x022FDD63CC95386D;
+    constexpr uint8_t POSITIONS[64] = {0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 28, 62,
+        5, 39, 46, 44, 42, 22, 9, 24, 35, 59, 56, 49, 18, 29, 11, 63, 52, 6, 26, 37, 40, 33, 47,
+        61, 45, 43, 21, 23, 58, 17, 10, 51, 25, 36, 32, 60, 20, 57, 16, 50, 31, 19, 15, 30, 14, 13,
         12};
-    return tab[((x & (0 - x)) * deb) >> 58];
+    return POSITIONS[((x & (0 - x)) * DE_BRUIJN) >> 58];
+#else
+    return std::countr_zero(x);
+#endif
 }
 
-/// Performs 62 divsteps on the low words f0, g0, accumulating the transition matrix in t.
-/// Variable time: runs of zero bits of g are consumed at once, and a small multiple of f
-/// cancelling up to 6 (or 4) low bits of g is derived per iteration. Retires fewer
-/// instructions per processed divstep than the branchless 59-step variant, which is what
-/// counts under SP1's flat per-instruction cost.
-constexpr int64_t divsteps_62_var(int64_t eta, uint64_t f0, uint64_t g0, Trans2x2& t) noexcept
+/// Runs BATCH divsteps (§8) from delta and the low 62 bits of f and g, f odd.
+/// Returns the transition matrix of the batch and the updated delta.
+[[gnu::noinline]] constexpr std::pair<TransitionMatrix, int> divsteps(
+    int delta, uint64_t f, uint64_t g) noexcept
 {
-    uint64_t u = 1, v = 0, q = 0, r = 1;
-    uint64_t f = f0, g = g0, m = 0;
-    uint32_t w = 0;
-    int i = 62, limit = 0, zeros = 0;
+    assert(f % 2 == 1);
 
-    for (;;)
+    // The matrix of the divsteps so far, scaled by 2ⁱ after i of them:
+    // u⋅f₀ + v⋅g₀ = 2ⁱ⋅f and q⋅f₀ + r⋅g₀ = 2ⁱ⋅g.
+    int64_t u = 1;
+    int64_t v = 0;
+    int64_t q = 0;
+    int64_t r = 1;
+    int left = BATCH;
+    while (true)
     {
-        // Use a sentinel bit to count zeros only up to i.
-        zeros = ctz64(g | (UINT64_MAX << i));
+        // While g is even, a divstep is (δ, f, g) → (1 + δ, f, g/2).
+        const auto zeros = ctz(g | (~uint64_t{0} << left));
         g >>= zeros;
         u <<= zeros;
         v <<= zeros;
-        eta -= zeros;
-        i -= zeros;
-        if (i == 0)
+        delta += zeros;
+        left -= zeros;
+        if (left == 0)
             break;
-        if (eta < 0)
+
+        // For odd g, a divstep is the conditional swap (δ, f, g) → (−δ, g, −f) if δ > 0,
+        // followed by the elimination (δ, f, g) → (1 + δ, f, (g + f)/2) (§8.2).
+        // neg_g is −g, kept apart to take the negation off the critical path.
+        auto neg_g = -g;
+        if (delta > 0)
         {
-            uint64_t tmp = f;
-            eta = -eta;
+            delta = -delta;
+            neg_g = f;
             f = g;
-            g = 0 - tmp;
-            tmp = u;
-            u = q;
-            q = 0 - tmp;
-            tmp = v;
-            v = r;
-            r = 0 - tmp;
-            // Cancel up to min(limit, 6) bottom bits of g by adding a multiple of f.
-            limit = (static_cast<int>(eta) + 1) > i ? i : (static_cast<int>(eta) + 1);
-            m = (UINT64_MAX >> (64 - limit)) & 63U;
-            w = static_cast<uint32_t>((f * g * (f * f - 2)) & m);
+            g = -neg_g;
+            std::swap(u, q);
+            std::swap(v, r);
+            q = -q;
+            r = -r;
         }
-        else
-        {
-            // Cancel up to min(limit, 4) bottom bits of g.
-            limit = (static_cast<int>(eta) + 1) > i ? i : (static_cast<int>(eta) + 1);
-            m = (UINT64_MAX >> (64 - limit)) & 15U;
-            w = static_cast<uint32_t>(f + (((f + 1) & 4) << 1));
-            w = static_cast<uint32_t>((-uint64_t{w} * g) & m);
-        }
-        g += f * w;
-        q += u * w;
-        r += v * w;
+
+        // Now δ ≤ 0, so the next 1 − δ divsteps are eliminations, also those for even g.
+        // With k = min(1 − δ, left), the first j = min(k, 5) of them add multiplier⋅f to g, for
+        // multiplier ≡ −g⋅f⁻¹ (mod 2ʲ), which gives g j trailing zeros for the shift above.
+        // f⁻¹ ≡ (3⋅f) ⊕ 2 (mod 2⁵) for all 16 odd residues, so multiplier takes one multiplication.
+        const auto k = std::min(1 - delta, left);
+        const auto multiplier = (neg_g * ((3 * f) ^ 2)) % (uint64_t{1} << k) % 32;
+        g += multiplier * f;
+        assert(g % (uint64_t{1} << std::min(k, 5)) == 0);
+        q += static_cast<int64_t>(multiplier) * u;
+        r += static_cast<int64_t>(multiplier) * v;
     }
-    t.u = static_cast<int64_t>(u);
-    t.v = static_cast<int64_t>(v);
-    t.q = static_cast<int64_t>(q);
-    t.r = static_cast<int64_t>(r);
-    return eta;
+    // The matrices T(δ, f, g) of §8.1 have determinant 1/2,
+    // so the matrix 2⁶²⋅T⋯T of the batch has determinant 2⁶².
+    assert(smul(u, r) - smul(v, q) == int128{uint64_t{1} << BATCH});
+    assert(smul(u, u < 0 ? -1 : 1) + smul(v, v < 0 ? -1 : 1) <= int128{uint64_t{1} << BATCH});
+    assert(smul(q, q < 0 ? -1 : 1) + smul(r, r < 0 ? -1 : 1) <= int128{uint64_t{1} << BATCH});
+    return {{u, v, q, r}, delta};
 }
 
-/// d, e := (t * [d, e] + modulus * [md, me]) / 2^62, with md, me chosen so the division is
-/// exact and the results stay in range (-2*modulus, modulus).
-constexpr void update_de_62(Signed62& d, Signed62& e, const Trans2x2& t, const Signed62& modulus,
-    uint64_t modulus_inv62) noexcept
+constexpr int64_t low_limb(const int128& x) noexcept
 {
-    const int64_t d0 = d.v[0], d1 = d.v[1], d2 = d.v[2], d3 = d.v[3], d4 = d.v[4];
-    const int64_t e0 = e.v[0], e1 = e.v[1], e2 = e.v[2], e3 = e.v[3], e4 = e.v[4];
-    const int64_t u = t.u, v = t.v, q = t.q, r = t.r;
-    // [md, me] start as zero; plus [u, q] if d is negative; plus [v, r] if e is negative.
-    const int64_t sd = d4 >> 63;
-    const int64_t se = e4 >> 63;
-    int64_t md = (u & sd) + (v & se);
-    int64_t me = (q & sd) + (r & se);
-    int128 cd = int128{u} * d0 + int128{v} * e0;
-    int128 ce = int128{q} * d0 + int128{r} * e0;
-    // Correct md, me so that t*[d,e]+modulus*[md,me] has 62 zero bottom bits.
-    md -= static_cast<int64_t>((modulus_inv62 * static_cast<uint64_t>(cd) +
-                                   static_cast<uint64_t>(md)) &
-                               static_cast<uint64_t>(M62));
-    me -= static_cast<int64_t>((modulus_inv62 * static_cast<uint64_t>(ce) +
-                                   static_cast<uint64_t>(me)) &
-                               static_cast<uint64_t>(M62));
-    cd += int128{modulus.v[0]} * md;
-    ce += int128{modulus.v[0]} * me;
-    cd >>= 62;
-    ce >>= 62;
-    cd += int128{u} * d1 + int128{v} * e1;
-    ce += int128{q} * d1 + int128{r} * e1;
-    if (modulus.v[1] != 0)
-    {
-        cd += int128{modulus.v[1]} * md;
-        ce += int128{modulus.v[1]} * me;
-    }
-    d.v[0] = static_cast<int64_t>(cd) & M62;
-    cd >>= 62;
-    e.v[0] = static_cast<int64_t>(ce) & M62;
-    ce >>= 62;
-    cd += int128{u} * d2 + int128{v} * e2;
-    ce += int128{q} * d2 + int128{r} * e2;
-    if (modulus.v[2] != 0)
-    {
-        cd += int128{modulus.v[2]} * md;
-        ce += int128{modulus.v[2]} * me;
-    }
-    d.v[1] = static_cast<int64_t>(cd) & M62;
-    cd >>= 62;
-    e.v[1] = static_cast<int64_t>(ce) & M62;
-    ce >>= 62;
-    cd += int128{u} * d3 + int128{v} * e3;
-    ce += int128{q} * d3 + int128{r} * e3;
-    if (modulus.v[3] != 0)
-    {
-        cd += int128{modulus.v[3]} * md;
-        ce += int128{modulus.v[3]} * me;
-    }
-    d.v[2] = static_cast<int64_t>(cd) & M62;
-    cd >>= 62;
-    e.v[2] = static_cast<int64_t>(ce) & M62;
-    ce >>= 62;
-    cd += int128{u} * d4 + int128{v} * e4;
-    ce += int128{q} * d4 + int128{r} * e4;
-    cd += int128{modulus.v[4]} * md;
-    ce += int128{modulus.v[4]} * me;
-    d.v[3] = static_cast<int64_t>(cd) & M62;
-    cd >>= 62;
-    e.v[3] = static_cast<int64_t>(ce) & M62;
-    ce >>= 62;
-    d.v[4] = static_cast<int64_t>(cd);
-    e.v[4] = static_cast<int64_t>(ce);
+    return static_cast<int64_t>(x[0] & LIMB_MASK);
 }
 
-/// f, g := t * [f, g] / 2^62 over the len active limbs (the division is exact).
-constexpr void update_fg_62_var(int len, Signed62& f, Signed62& g, const Trans2x2& t) noexcept
+/// Computes [f, g] = t⋅[f, g] / 2⁶² for the first size limbs of f and g, with t the matrix of the
+/// divsteps of their low limbs: the division is exact and the results fit in size limbs (§8.3).
+template <size_t N>
+[[gnu::always_inline]] constexpr void update_fg(
+    Limbs<N>& f, Limbs<N>& g, size_t size, const TransitionMatrix& t) noexcept
 {
-    const int64_t u = t.u, v = t.v, q = t.q, r = t.r;
-    int64_t fi = f.v[0];
-    int64_t gi = g.v[0];
-    int128 cf = int128{u} * fi + int128{v} * gi;
-    int128 cg = int128{q} * fi + int128{r} * gi;
-    cf >>= 62;
-    cg >>= 62;
-    for (int i = 1; i < len; ++i)
+    const auto [u, v, q, r] = t;
+    auto cf = smul(u, f[0]) + smul(v, g[0]);
+    auto cg = smul(q, f[0]) + smul(r, g[0]);
+    assert(low_limb(cf) == 0 && low_limb(cg) == 0);
+    cf >>= BATCH;
+    cg >>= BATCH;
+    for (size_t i = 1; i < size; ++i)
     {
-        fi = f.v[i];
-        gi = g.v[i];
-        cf += int128{u} * fi + int128{v} * gi;
-        cg += int128{q} * fi + int128{r} * gi;
-        f.v[i - 1] = static_cast<int64_t>(cf) & M62;
-        cf >>= 62;
-        g.v[i - 1] = static_cast<int64_t>(cg) & M62;
-        cg >>= 62;
+        cf += smul(u, f[i]) + smul(v, g[i]);
+        cg += smul(q, f[i]) + smul(r, g[i]);
+        f[i - 1] = low_limb(cf);
+        g[i - 1] = low_limb(cg);
+        cf >>= BATCH;
+        cg >>= BATCH;
     }
-    f.v[len - 1] = static_cast<int64_t>(cf);
-    g.v[len - 1] = static_cast<int64_t>(cg);
+    f[size - 1] = static_cast<int64_t>(cf);
+    g[size - 1] = static_cast<int64_t>(cg);
 }
 
-/// Reduces r from range (-2*modulus, modulus) to [0, modulus), negating first if sign < 0.
-constexpr void normalize_62(Signed62& r, int64_t sign, const Signed62& modulus) noexcept
+/// Computes [vn, rn] = (t⋅[vn, rn] + mod⋅[mv, mr]) / 2⁶², with mv and mr making the division
+/// exact. Requires vn and rn in (−2⋅mod, mod), the row sums of t at most 2⁶², and
+/// mod_inv⋅mod ≡ 1 (mod 2⁶⁴). The results are in (−2⋅mod, mod).
+template <size_t N>
+[[gnu::always_inline]] constexpr void update_vr(Limbs<N>& vn, Limbs<N>& rn,
+    const TransitionMatrix& t, const Limbs<N>& mod, uint64_t mod_inv) noexcept
 {
-    int64_t r0 = r.v[0], r1 = r.v[1], r2 = r.v[2], r3 = r.v[3], r4 = r.v[4];
+    const auto [u, v, q, r] = t;
 
-    int64_t cond_add = r4 >> 63;
-    r0 += modulus.v[0] & cond_add;
-    r1 += modulus.v[1] & cond_add;
-    r2 += modulus.v[2] & cond_add;
-    r3 += modulus.v[3] & cond_add;
-    r4 += modulus.v[4] & cond_add;
-    const int64_t cond_negate = sign >> 63;
-    r0 = (r0 ^ cond_negate) - cond_negate;
-    r1 = (r1 ^ cond_negate) - cond_negate;
-    r2 = (r2 ^ cond_negate) - cond_negate;
-    r3 = (r3 ^ cond_negate) - cond_negate;
-    r4 = (r4 ^ cond_negate) - cond_negate;
-    r1 += r0 >> 62;
-    r0 &= M62;
-    r2 += r1 >> 62;
-    r1 &= M62;
-    r3 += r2 >> 62;
-    r2 &= M62;
-    r4 += r3 >> 62;
-    r3 &= M62;
+    // Counting negative vn or rn as itself plus mod keeps |u⋅vn + v⋅rn| < 2⁶²⋅mod; subtracting
+    // less than 2⁶² multiples of mod then makes the division exact, with results in (−2⋅mod, mod).
+    const auto vn_sign = vn[N - 1] >> 63;
+    const auto rn_sign = rn[N - 1] >> 63;
+    auto mv = (u & vn_sign) + (v & rn_sign);
+    auto mr = (q & vn_sign) + (r & rn_sign);
+    auto cv = smul(u, vn[0]) + smul(v, rn[0]);
+    auto cr = smul(q, vn[0]) + smul(r, rn[0]);
 
-    cond_add = r4 >> 63;
-    r0 += modulus.v[0] & cond_add;
-    r1 += modulus.v[1] & cond_add;
-    r2 += modulus.v[2] & cond_add;
-    r3 += modulus.v[3] & cond_add;
-    r4 += modulus.v[4] & cond_add;
-    r1 += r0 >> 62;
-    r0 &= M62;
-    r2 += r1 >> 62;
-    r1 &= M62;
-    r3 += r2 >> 62;
-    r2 &= M62;
-    r4 += r3 >> 62;
-    r3 &= M62;
-
-    r.v[0] = r0;
-    r.v[1] = r1;
-    r.v[2] = r2;
-    r.v[3] = r3;
-    r.v[4] = r4;
+    // Subtract from m the residue modulo 2⁶² that cancels the low limb of c + mod⋅m.
+    const auto cancel = [mod_inv](const int128& c, int64_t m) noexcept {
+        const auto residue = mod_inv * c[0] + static_cast<uint64_t>(m);
+        return m - static_cast<int64_t>(residue & LIMB_MASK);
+    };
+    mv = cancel(cv, mv);
+    mr = cancel(cr, mr);
+    cv += smul(mod[0], mv);
+    cr += smul(mod[0], mr);
+    assert(low_limb(cv) == 0 && low_limb(cr) == 0);
+    cv >>= BATCH;
+    cr >>= BATCH;
+    // TODO(gcc-14): Unroll by the template-dependent count N.
+#pragma GCC unroll 8
+    for (size_t i = 1; i < N; ++i)
+    {
+        cv += smul(u, vn[i]) + smul(v, rn[i]) + smul(mod[i], mv);
+        cr += smul(q, vn[i]) + smul(r, rn[i]) + smul(mod[i], mr);
+        vn[i - 1] = low_limb(cv);
+        rn[i - 1] = low_limb(cr);
+        cv >>= BATCH;
+        cr >>= BATCH;
+    }
+    vn[N - 1] = static_cast<int64_t>(cv);
+    rn[N - 1] = static_cast<int64_t>(cr);
 }
 
-/// Modular inverse of x mod an odd modulus >= 3, 0 <= x < mod.
-/// Returns 0 when the inverse does not exist (gcd(x, mod) != 1, including x == 0).
+/// Splits x into N limbs.
+template <size_t N, typename UintT>
+constexpr Limbs<N> to_limbs(const UintT& x) noexcept
+{
+    Limbs<N> r{};
+    for (size_t i = 0; i < N; ++i)
+        r[i] = static_cast<int64_t>((x >> (i * BATCH))[0] & LIMB_MASK);
+    return r;
+}
+
+/// Returns the value of the first size limbs of a.
+template <typename SintT, size_t N>
+constexpr SintT from_limbs(const Limbs<N>& a, size_t size) noexcept
+{
+    SintT r = a[size - 1];
+    for (size_t i = size - 1; i != 0; --i)
+        r = (r << BATCH) | SintT{a[i - 1]};
+    return r;
+}
+
+}  // namespace safegcd
+
+/// Computes scale⋅x⁻¹ % mod, i.e. the modular inverse of x scaled by the given factor.
+/// Returns 0 for non-invertible x (including x == 0).
+/// Requires an odd mod not less than 3, and both x and scale less than mod.
+/// Runs in variable time.
 ///
-/// @param seed  The initial Bezout coefficient, normally 1. The algorithm keeps the invariant
-///              d⋅x ≡ seed⋅f and e⋅x ≡ seed⋅g (mod), so it terminates with d = ±seed⋅x⁻¹:
-///              scaling the seed scales the result. Passing R² therefore inverts a Montgomery
-///              value in place -- R²⋅(xR)⁻¹ = x⁻¹R -- with no conversion on either side,
-///              the same trick inv_binary_gcd() uses. Must be < mod to keep e in bounds.
-constexpr intx::uint256 modinv256(
-    const intx::uint256& x, const intx::uint256& mod, const intx::uint256& seed) noexcept
+/// Implements the safegcd algorithm of D. J. Bernstein and B.-Y. Yang,
+/// "Fast constant-time gcd computation and modular inversion", IACR TCHES 2019(3),
+/// https://eprint.iacr.org/2019/266 (section and theorem numbers of its 2019-04-13 version).
+/// The comments in the function body describe the implementation details.
+template <typename UintT>
+constexpr UintT modinv_scaled(const UintT& x, const UintT& scale, const UintT& mod) noexcept
 {
-    const Signed62 modulus = to_signed62(mod);
-    const uint64_t modulus_inv62 = modinv_pow2(mod[0]) & static_cast<uint64_t>(M62);
-    Signed62 d{{0, 0, 0, 0, 0}};
-    Signed62 e = to_signed62(seed);
-    Signed62 f = modulus;
-    Signed62 g = to_signed62(x);
-    int len = 5;
-    int64_t eta = -1;  // eta = -delta; delta is initially 1.
+    // As in §12.1, batches of 62 divsteps run on the low bits, and their transition matrix is
+    // then applied to the full values. The code departs from the paper's recip2 (§11) in:
+    // 1. It stops at g = 0, not after the divsteps count of Theorem 11.2.
+    // 2. A batch does the divsteps of all trailing zeros of g at once, and cancels up to 5 low
+    //    bits of g by adding a multiple of f.
+    // 3. The inverse is the top-right vₙ of the matrix product, as in recip2, but each batch
+    //    updates [vₙ, rₙ] modulo mod and divides it by 2⁶², not by a power of 1/2 at the end.
+    // 4. The values are signed integers in 62-bit limbs, and f and g drop a top limb that only
+    //    extends the sign.
+    // 5. rₙ starts as scale, and the gcd is checked.
+    //
+    // The first four, and the correction that keeps vₙ and rₙ in (−2⋅mod, mod), follow
+    // libsecp256k1's modinv64_var (which cancels up to 6 bits after a swap and 4 otherwise), see
+    // https://github.com/bitcoin-core/secp256k1/blob/master/doc/safegcd_implementation.md.
 
-    // 62 divsteps per iteration until g = 0; termination is bounded by ~741 divsteps
-    // for 256-bit inputs (Bernstein-Yang 2019).
-    while (true)
+    using namespace safegcd;
+
+    assert((mod & 1) == 1);
+    assert(mod >= 3);
+    assert(x < mod);
+    assert(scale < mod);  // Otherwise rn starts out of its range.
+
+    // f and g are in [−mod, mod], vn and rn in (−2⋅mod, mod): 2 bits more than UintT.
+    constexpr auto N = (UintT::num_bits + 2 + BATCH - 1) / BATCH;
+    const auto mod_limbs = to_limbs<N>(mod);
+    const auto mod_inv = modinv_pow2(mod[0]);
+
+    // (δ, f, g) = divstepⁿ(1, mod, x) (Theorem 11.2), vn⋅x ≡ scale⋅f and rn⋅x ≡ scale⋅g (mod mod).
+    int delta = 1;
+    auto f = mod_limbs;
+    auto g = to_limbs<N>(x);
+    Limbs<N> vn{};
+    auto rn = to_limbs<N>(scale);
+    size_t fg_size = N;  // The limbs of f and g in use, the higher limbs are stale.
+
+    using SintT = intx::sint<UintT::num_bits + 64>;
+    [[maybe_unused]] const auto in_fg_range = [&mod](const Limbs<N>& a, size_t size) noexcept {
+        const auto value = from_limbs<SintT>(a, size);
+        return value + mod >= 0 && value <= mod;
+    };
+    [[maybe_unused]] const auto in_vr_range = [&mod](const Limbs<N>& a) noexcept {
+        const auto value = from_limbs<SintT>(a, N);
+        return value + mod + mod > 0 && value < mod;
+    };
+
+    // For |f|, |g| < 2ᵈ, d ≥ 46, g = 0 after ⌊(49⋅d + 57)/17⌋ divsteps (Theorem 11.2).
+    [[maybe_unused]] constexpr auto ITERATIONS = (49 * UintT::num_bits + 57) / 17;
+    for ([[maybe_unused]] unsigned num_divsteps = 0;; num_divsteps += BATCH)
     {
-        Trans2x2 t{};
-        eta = divsteps_62_var(
-            eta, static_cast<uint64_t>(f.v[0]), static_cast<uint64_t>(g.v[0]), t);
-        update_de_62(d, e, t, modulus, modulus_inv62);
-        update_fg_62_var(len, f, g, t);
-        if (g.v[0] == 0)
+        assert(num_divsteps < ITERATIONS);
+        const auto [t, new_delta] =
+            divsteps(delta, static_cast<uint64_t>(f[0]), static_cast<uint64_t>(g[0]));
+        delta = new_delta;
+        update_fg(f, g, fg_size, t);
+        assert(in_fg_range(f, fg_size) && in_fg_range(g, fg_size));
+        update_vr(vn, rn, t, mod_limbs, mod_inv);
+        assert(in_vr_range(vn) && in_vr_range(rn));
+
+        int64_t g_any = 0;
+        for (size_t i = 0; i < fg_size; ++i)
+            g_any |= g[i];
+        if (g_any == 0)
+            break;
+
+        // Drop the top limbs of f and g if both are 0 or −1: the limbs below take the sign.
+        const auto f_top = f[fg_size - 1];
+        const auto g_top = g[fg_size - 1];
+        if (fg_size >= 2 && (f_top == 0 || f_top == -1) && (g_top == 0 || g_top == -1))
         {
-            int64_t cond = 0;
-            for (int j = 1; j < len; ++j)
-                cond |= g.v[j];
-            if (cond == 0)
-                break;
-        }
-        // Shrink the active length while the top limbs of f and g are redundant sign words.
-        const int64_t fn = f.v[len - 1];
-        const int64_t gn = g.v[len - 1];
-        int64_t cond = (int64_t{len} - 2) >> 63;
-        cond |= fn ^ (fn >> 63);
-        cond |= gn ^ (gn >> 63);
-        if (cond == 0)
-        {
-            f.v[len - 2] |= static_cast<int64_t>(static_cast<uint64_t>(fn) << 62);
-            g.v[len - 2] |= static_cast<int64_t>(static_cast<uint64_t>(gn) << 62);
-            --len;
+            f[fg_size - 2] += f_top << BATCH;
+            g[fg_size - 2] += g_top << BATCH;
+            --fg_size;
         }
     }
 
-    // g == 0 now, so f == +/- gcd(x, mod); d == +/- inverse when the gcd is 1.
-    // x == 0 leaves f == mod, caught below. Normalizing f maps +1 -> 1 and -1 -> mod-1.
-    Signed62 fr{{0, 0, 0, 0, 0}};
-    for (int j = 0; j < len; ++j)
-        fr.v[j] = f.v[j];
-    normalize_62(fr, 0, modulus);
-    const auto f_norm = from_signed62(fr);
-    if (f_norm == 1)
-        normalize_62(d, 0, modulus);
-    else if (f_norm == mod - 1)
-        normalize_62(d, -1, modulus);
-    else
+    // Now f = ±gcd(x, mod), and vn ≡ ±scale⋅x⁻¹ (mod mod) if the gcd is 1.
+    // TODO: For a prime mod the sign of f would do (the gcd is 1, or x = 0 and vn = 0). Specialize,
+    //   e.g. with an is_prime template parameter, unless a compile-time ModArith modulus covers it.
+    const auto f_value = from_limbs<SintT>(f, fg_size);
+    if (f_value != 1 && f_value != -1) [[unlikely]]
         return 0;
-    return from_signed62(d);
+
+    // Move vn from (−2⋅mod, mod) to [0, mod), negated if f = −1.
+    auto vn_value = from_limbs<SintT>(vn, N);
+    if (vn_value < 0)
+        vn_value += mod;
+    if (f_value == -1)
+        vn_value = -vn_value;
+    if (vn_value < 0)
+        vn_value += mod;
+    assert(vn_value >= 0 && vn_value < mod);
+    return static_cast<UintT>(vn_value);
 }
-}  // namespace detail
-#endif  // defined(__SIZEOF_INT128__)
+// NOLINTEND(*-signed-bitwise)
 
 
 /// The modular arithmetic operations using the Montgomery form of the values.
@@ -1808,35 +1728,9 @@ public:
         }
 #endif
 
-        assert((mod_ & 1) == 1);
-        assert(mod_ >= 3);
-#if defined(__SIZEOF_INT128__)
-        if constexpr (UintT::num_bits == 256)
-        {
-            // Variable-time safegcd, several times cheaper than the binary GCD below,
-            // which remains the fallback for other widths and the test reference.
-            // Seeding with R² inverts the Montgomery value directly, so neither a
-            // from_mont() on the way in nor a to_mont() on the way out is needed.
-            // This also covers the SP1 BN case, where R² is 1 and values are not in
-            // Montgomery form: the seed is then the plain 1 the algorithm expects.
-            return detail::modinv256(x, mod_, r_squared_);
-        }
-        else
-#endif
-        {
-            return inv_binary_gcd(x);
-        }
-    }
-
-    /// Reference modular inversion: binary extended GCD, constant path count.
-    /// Input and result in Montgomery form; returns 0 for non-invertible x.
-    constexpr UintT inv_binary_gcd(const UintT& x) const noexcept
-    {
-        assert((mod_ & 1) == 1);
-        assert(mod_ >= 3);
-
         // The input XR would invert to X⁻¹R⁻¹, so scaling by R² gives the expected Montgomery
-        // form X⁻¹R at no extra cost.
+        // form X⁻¹R at no extra cost. This also covers the SP1 BN case, where R² is 1 and the
+        // values are not in Montgomery form.
         return modinv_scaled(x, r_squared_, mod_);
     }
 };

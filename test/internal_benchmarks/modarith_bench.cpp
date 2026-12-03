@@ -77,20 +77,6 @@ void modarith_inv(benchmark::State& state)
         b = m.inv(m.add(b, a));
     }
 }
-
-template <typename UintT, const UintT& Mod>
-void modarith_inv_binary_gcd(benchmark::State& state)
-{
-    const evmone::crypto::ModArith<UintT> m{Mod};
-    auto a = m.to_mont(Mod / 2);
-    auto b = m.to_mont(Mod / 3);
-
-    while (state.KeepRunningBatch(2))
-    {
-        a = m.inv_binary_gcd(m.add(a, b));
-        b = m.inv_binary_gcd(m.add(b, a));
-    }
-}
 }  // namespace
 
 BENCHMARK_TEMPLATE(modarith_add, uint256, bn254);
@@ -101,5 +87,3 @@ BENCHMARK_TEMPLATE(modarith_mul, uint256, bn254);
 BENCHMARK_TEMPLATE(modarith_mul, uint256, secp256k1);
 BENCHMARK_TEMPLATE(modarith_inv, uint256, bn254);
 BENCHMARK_TEMPLATE(modarith_inv, uint256, secp256k1);
-BENCHMARK_TEMPLATE(modarith_inv_binary_gcd, uint256, bn254);
-BENCHMARK_TEMPLATE(modarith_inv_binary_gcd, uint256, secp256k1);

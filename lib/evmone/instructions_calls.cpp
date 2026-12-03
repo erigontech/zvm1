@@ -141,10 +141,8 @@ inline void store_value(evmc_uint256be& dst, const uint256& x) noexcept
     intx::be::store(dst.bytes, x);
 #endif
 }
-}  // namespace
 
 /// Converts an opcode to matching EVMC call kind.
-/// NOLINTNEXTLINE(misc-use-internal-linkage) fixed in clang-tidy 20.
 consteval evmc_call_kind to_call_kind(Opcode op) noexcept
 {
     switch (op)
@@ -164,6 +162,7 @@ consteval evmc_call_kind to_call_kind(Opcode op) noexcept
         intx::unreachable();
     }
 }
+}  // namespace
 
 template <Opcode Op>
 Result call_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept

@@ -35,7 +35,7 @@ executors:
       CMAKE_BUILD_PARALLEL_LEVEL: 16
   linux-gcc-min:
     docker:
-      - image: ethereum/cpp-build-env:20-gcc-11
+      - image: chfast/cpp-build-env:25-gcc-12
     resource_class: small
     environment:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
@@ -52,7 +52,7 @@ executors:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
   linux-base:
     docker:
-      - image: cimg/base:edge-22.04
+      - image: cimg/base:edge-24.04
     resource_class: medium
     environment:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
@@ -141,6 +141,10 @@ commands:
       fixtures_suffix:
         type: string
         default: ""
+      formats:
+        description: "The fixture formats to unpack"
+        type: string
+        default: "state_tests blockchain_tests"
     steps:
       - run:
           name: "Download test fixtures: <<parameters.repo>> <<parameters.release>>"
@@ -149,7 +153,8 @@ commands:
             find . -delete
             rm -f /tmp/fixtures<<parameters.fixtures_suffix>>.tar.gz
             curl -L --fail --retry 3 -C - --output-dir /tmp -O https://github.com/<<parameters.repo>>/releases/download/<<parameters.release>>/fixtures<<parameters.fixtures_suffix>>.tar.gz
-            tar -xzf /tmp/fixtures<<parameters.fixtures_suffix>>.tar.gz
+            tar -xzf /tmp/fixtures<<parameters.fixtures_suffix>>.tar.gz $(printf 'fixtures/%s ' <<parameters.formats>>)
+            rm /tmp/fixtures<<parameters.fixtures_suffix>>.tar.gz
             ls -l
 
   run_execution_spec_tests:
@@ -379,7 +384,7 @@ jobs:
       - run:
           name: "Check spelling"
           command: |
-            codespell --quiet-level=4 --ignore-words=.codespell-ignore --skip=./lib/evmone_precompiles/keccak.c
+            codespell --quiet-level=4 --ignore-words=.codespell-ignore --skip=./lib/evmone_precompiles/keccak.cpp
 
   release-linux:
     executor: linux-gcc-latest
@@ -465,7 +470,7 @@ jobs:
       CMAKE_OPTIONS: -DCOVERAGE=1
     steps:
       - build
-      # The development (devnet) tests. Disabled while tests@v21.0.1 covers them.
+      # The development (devnet) tests. Disabled while tests@v21.0.3 covers them.
       # - run_execution_spec_tests:
       #     release: tests-glamsterdam-devnet@v8.1.4
       #     fixtures_suffix: _glamsterdam-devnet
@@ -474,7 +479,7 @@ jobs:
       #     ignore_filename_regex: lib/evmone/(advanced|cpu_check|eof|lru_cache|tracing|vm)|test/(experimental|unittests)
       #     binaries: evmone
       - run_execution_spec_tests:
-          release: tests@v21.0.1
+          release: tests@v21.0.3
       - collect_coverage_clang:
           flags: eest-stable
           ignore_filename_regex: lib/evmone/(advanced|cpu_check|eof|lru_cache|tracing|vm)|test/(experimental|unittests)
@@ -534,7 +539,8 @@ jobs:
     steps:
       - build
       - download_execution_spec_tests:
-          release: tests@v21.0.1
+          release: tests@v21.0.3
+          formats: state_tests
       - run:
           name: "Execution spec tests (state_tests)"
           working_directory: ~/build
@@ -554,7 +560,8 @@ jobs:
           command: sudo apt-get -q update && sudo apt-get -qy install libgmp-dev
       - build
       - download_execution_spec_tests:
-          release: tests@v21.0.1
+          release: tests@v21.0.3
+          formats: state_tests
       - run:
           name: "Execution spec tests (state_tests)"
           working_directory: ~/build
@@ -611,7 +618,7 @@ jobs:
       - build
       - test
       - run_execution_spec_tests:
-          release: tests@v21.0.1
+          release: tests@v21.0.3
 
   clang-tidy:
     executor: linux-clang-selfhosted

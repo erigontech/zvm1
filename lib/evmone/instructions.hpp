@@ -141,10 +141,10 @@ constexpr void fast_swap(uint256& x, uint256& y) noexcept
     // clang missed optimization: https://github.com/llvm/llvm-project/issues/59116
     // TODO(clang): Check if #59116 bug fix has been released.
 
-    auto t0 = x[0];
-    auto t1 = x[1];
-    auto t2 = x[2];
-    auto t3 = x[3];
+    const auto t0 = x[0];
+    const auto t1 = x[1];
+    const auto t2 = x[2];
+    const auto t3 = x[3];
     x = y;
     y[0] = t0;
     y[1] = t1;
@@ -200,14 +200,8 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
     return num_words(size_in_bytes) * WordCopyCost;
 }
 
-/// Grows EVM memory and checks its cost.
-///
-/// This function should not be inlined because this may affect other inlining decisions:
-/// - making check_memory() too costly to inline,
-/// - making mload()/mstore()/mstore8() too costly to inline.
-///
-/// TODO: This function should be moved to Memory class.
-[[gnu::noinline]] inline int64_t grow_memory(
+/// Grows EVM memory and checks its cost: any growth, the general case of grow_memory().
+[[gnu::noinline]] inline int64_t grow_memory_general(
     int64_t gas_left, Memory& memory, uint64_t new_size) noexcept
 {
     // This implementation recomputes memory.size(). This value is already known to the caller
@@ -215,9 +209,9 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
 
     // Use unsigned arithmetic to avoid signed division overhead on rv32im.
     // new_size is at most 2 * max_buffer_size, so the word counts stay below 2^28.
+#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     const auto new_words = static_cast<uint32_t>((new_size + (word_size - 1)) / word_size);
     const auto current_words = static_cast<uint32_t>(memory.size() >> 5);  // / 32
-#if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     if (new_words < 65536) [[likely]]
     {
         // Below 2 MB of memory both squares fit 32 bits, so the cost does: on rv32 this is one
@@ -236,20 +230,82 @@ constexpr int64_t copy_cost(uint64_t size_in_bytes) noexcept
             memory.grow(static_cast<size_t>(new_words) * word_size);
         return gas_left;
     }
+#else
+    // 64-bit word counts elsewhere: on rv64 the 32-bit ones would cost a zero-extension each, and
+    // the new size a mask.
+    const uint64_t new_words = (new_size + (word_size - 1)) / word_size;
+    const uint64_t current_words = memory.size() / word_size;
 #endif
     // The square must be computed in 64 bits: it wraps uint32 once memory crosses
     // 2MB (65536 words), which turns the cost delta negative-then-huge and OOGs the
     // frame. On rv32im a 32x32->64 multiply is still a single mul/mulhu pair.
-    const auto new_cost =
-        3 * static_cast<uint64_t>(new_words) + (static_cast<uint64_t>(new_words) * new_words >> 9);  // / 512
-    const auto current_cost =
-        3 * static_cast<uint64_t>(current_words) + (static_cast<uint64_t>(current_words) * current_words >> 9);
+    const auto new_words64 = static_cast<uint64_t>(new_words);
+    const auto current_words64 = static_cast<uint64_t>(current_words);
+    const auto new_cost = 3 * new_words64 + (new_words64 * new_words64 >> 9);  // / 512
+    const auto current_cost = 3 * current_words64 + (current_words64 * current_words64 >> 9);
     const auto cost = static_cast<int64_t>(new_cost - current_cost);
 
     gas_left -= cost;
+    // TODO: With 32-bit size_t, a new size of 2^32 bytes or more wraps around here and the memory
+    // access goes out of bounds. This needs about 3.5e13 gas, far above real gas limits.
     if (gas_left >= 0) [[likely]]
-        memory.grow(static_cast<size_t>(new_words) * word_size);
+        memory.grow(static_cast<size_t>(new_words64 * word_size));
     return gas_left;
+}
+
+/// The memory cost of a growth by one word, for a memory of n words.
+///
+/// From n to n + 1 words the memory cost grows by 3 + (n + 1)^2 / 512 - n^2 / 512.
+/// With n^2 = 512q + r, (n + 1)^2 = 512q + r + 2n + 1, so the growth is
+/// (r + 2n + 1 + 3 * 512) / 512. Only r = n^2 % 512 is needed, so n^2 may wrap around
+/// and 32-bit arithmetic is exact: offsets and sizes are limited to 32 bits, so the
+/// memory has at most 2^28 words.
+constexpr uint32_t one_word_growth_cost(uint32_t n) noexcept
+{
+    return (n * n % 512 + 2 * n + 1 + 3 * 512) / 512;
+}
+
+/// Grows EVM memory and checks its cost.
+///
+/// This function should not be inlined because this may affect other inlining decisions:
+/// - making check_memory() too costly to inline,
+/// - making mload()/mstore()/mstore8() too costly to inline.
+///
+/// A growth by one word within the capacity is made here: MSTORE makes its own
+/// (check_memory_for_mstore()), so these come mostly from the copies and MLOAD. Any other goes to
+/// grow_memory_general(), out of line, so that this function saves no callee-saved registers.
+///
+/// @param new_size  The memory size needed, larger than the current one.
+///
+/// TODO: This function should be moved to Memory class.
+[[gnu::noinline]] inline int64_t grow_memory(
+    int64_t gas_left, Memory& memory, uint64_t new_size) noexcept
+{
+    const auto size = memory.size();
+    assert(new_size > size);
+    if (new_size <= size + word_size && size + word_size <= memory.capacity()) [[likely]]
+    {
+        const auto n = static_cast<uint32_t>(size / word_size);
+        const auto cost = one_word_growth_cost(n);
+        gas_left -= int64_t{cost};
+        if (gas_left >= 0) [[likely]]
+            memory.grow(size + word_size);
+        return gas_left;
+    }
+    return grow_memory_general(gas_left, memory, new_size);
+}
+
+/// Whether the offset of a memory access exceeds max_buffer_size, which fails the access.
+///
+/// Not offset > max_buffer_size: the branch-free intx comparison takes more instructions with
+/// GCC, and this check almost never fails, so its branches are predicted. Not the condition
+/// returned either: GCC guesses its branches even and keeps that guess where it inlines this,
+/// while it guesses an early return unlikely, as in the memory checks themselves.
+[[gnu::always_inline]] inline bool exceeds_max_buffer_size(const uint256& offset) noexcept
+{
+    if (((offset[3] | offset[2] | offset[1]) != 0) || (offset[0] > max_buffer_size))
+        return true;  // NOLINT(readability-simplify-boolean-expr)
+    return false;
 }
 
 /// Check memory requirements of a reasonable size.
@@ -276,10 +332,7 @@ inline bool check_memory(
     }
     return true;
 #else
-    // TODO: This should be done in intx.
-    // There is "branchless" variant of this using | instead of ||, but benchmarks difference
-    // is within noise. This should be decided when moving the implementation to intx.
-    if (((offset[3] | offset[2] | offset[1]) != 0) || (offset[0] > max_buffer_size))
+    if (exceeds_max_buffer_size(offset))
         return false;
 
     const auto new_size = static_cast<uint64_t>(offset) + size;
@@ -344,9 +397,7 @@ inline bool check_memory(
 
 /// check_memory32() for the 32 bytes of MSTORE. A store starting at or below the end of the memory
 /// grows it by one word (85% of MSTORE's growths on mainnet blocks), which is made here rather
-/// than in grow_memory(). From n to n + 1 words the cost is 3 + (n + 1)^2 / 512 - n^2 / 512
-/// (floored divisions), that is 3 + (n^2 % 512 + 2n + 1) / 512, and n^2 % 512 is the low 9 bits
-/// of the wrapped 32-bit square: exact at any size.
+/// than in grow_memory().
 inline bool check_memory_for_mstore(
     int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
 {
@@ -364,7 +415,7 @@ inline bool check_memory_for_mstore(
         if (w0 <= size && size + word_size <= memory.capacity())
         {
             const auto n = static_cast<uint32_t>(size >> 5);
-            const auto cost = 3 + ((((n * n) & 511) + 2 * n + 1) >> 9);
+            const auto cost = one_word_growth_cost(n);
             // A plain 64-bit subtraction: a deduct_gas()-style low-word update keeps gas_left in a
             // register pair across every MSTORE.
             if ((gas_left -= cost) < 0)
@@ -373,7 +424,72 @@ inline bool check_memory_for_mstore(
         }
         else
         {
-            gas_left = grow_memory(gas_left, memory, uint64_t{w0} + 32);
+            // Not by one word within the capacity: the general growth, without grow_memory()'s
+            // test for it.
+            gas_left = grow_memory_general(gas_left, memory, uint64_t{w0} + 32);
+            if (gas_left < 0) [[unlikely]]
+                return false;
+        }
+    }
+    at = w0;
+    return true;
+}
+#else
+/// check_memory() for a 32-byte access (MLOAD), which also gives the offset it checked.
+///
+/// The access lies inside the memory when the offset is below Memory::limit32(): one compare,
+/// where the size test adds 32 to the offset first.
+[[gnu::always_inline]] inline bool check_memory32(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    if (exceeds_max_buffer_size(offset))
+        return false;
+
+    const auto w0 = static_cast<size_t>(offset[0]);
+    if (w0 >= memory.limit32())
+    {
+        gas_left = grow_memory(gas_left, memory, uint64_t{w0} + 32);
+        if (gas_left < 0) [[unlikely]]
+            return false;
+    }
+    at = w0;
+    return true;
+}
+
+/// check_memory32() for the 32 bytes of MSTORE, which grows the memory by one word itself when the
+/// store starts at most at the memory end, as the rv32 version above: no call, and no zeroing of
+/// the new word when the store starts at the end.
+inline bool check_memory_for_mstore(
+    int64_t& gas_left, Memory& memory, const uint256& offset, size_t& at) noexcept
+{
+    if (exceeds_max_buffer_size(offset))
+        return false;
+
+    const auto w0 = static_cast<size_t>(offset[0]);
+    if (w0 >= memory.limit32()) [[unlikely]]
+    {
+        const auto size = memory.size();
+        if (w0 <= size && size + word_size <= memory.capacity())
+        {
+            const auto n = static_cast<uint32_t>(size >> 5);
+            const auto cost = one_word_growth_cost(n);
+            if ((gas_left -= cost) < 0)
+                return false;
+            memory.grow_word_for_store(w0);
+        }
+        else if (w0 == 0x40 && size == 0)
+        {
+            // Solidity's prologue mstore(0x40, 0x80) as the frame's first memory access, which the
+            // rv32 PUSH1+MSTORE fusion takes too: 0 to 3 words cost 3 * 3 + 3^2 / 512 = 9 gas.
+            if ((gas_left -= 9) < 0)
+                return false;
+            memory.grow_empty_for_store_at_64();
+        }
+        else
+        {
+            // Not by one word within the capacity: the general growth, without grow_memory()'s
+            // test for it.
+            gas_left = grow_memory_general(gas_left, memory, uint64_t{w0} + 32);
             if (gas_left < 0) [[unlikely]]
                 return false;
         }
@@ -398,7 +514,7 @@ inline bool check_memory(
 #else
     // This check has 3 same word checks with the check above.
     // However, compilers do decent although not perfect job unifying common instructions.
-    // TODO: This should be done in intx.
+    // Not size > max_buffer_size, as in the offset check.
     if (((size[3] | size[2] | size[1]) != 0) || (size[0] > max_buffer_size))
         return false;
 #endif
@@ -538,18 +654,14 @@ template <unsigned T>
 
 inline void div(StackTop stack) noexcept
 {
-    // Powers of two of any width become word shifts into the divisor's slot. The words the zero
-    // test loads give the top non-zero word, and each branch below goes straight to its own case.
+    // Powers of two of any width become word shifts into the divisor's slot. Each branch below
+    // goes straight to the case of the top non-zero word. A division by 0 gives 0: the divisor
+    // 0 is left in its slot.
     uint256& v = stack[1];
     const uint256& x = stack[0];
     const word32* const vw = reinterpret_cast<const word32*>(&v);
     const uint32_t w0 = vw[0], w1 = vw[1], w2 = vw[2], w3 = vw[3];
     const uint32_t w4 = vw[4], w5 = vw[5], w6 = vw[6], w7 = vw[7];
-    if ((w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0) [[unlikely]]
-    {
-        v = 0;
-        return;
-    }
     if (w7 != 0)
         div_top<7>(x, v, w7, w0 | w1 | w2 | w3 | w4 | w5 | w6);
     else if (w6 != 0)
@@ -564,18 +676,13 @@ inline void div(StackTop stack) noexcept
         div_top<2>(x, v, w2, w0 | w1);
     else if (w1 != 0)
         div_top<1>(x, v, w1, w0);
-    else
+    else if (w0 != 0) [[likely]]
         div_top<0>(x, v, w0, 0);
 }
 #else
 inline void div(StackTop stack) noexcept
 {
     auto& v = stack[1];
-    if (v == 0) [[unlikely]]
-    {
-        v = 0;
-        return;
-    }
     // Fast path: if divisor fits in a single 64-bit word (top 3 words are zero),
     // we can avoid the expensive multi-word Knuth division.
     if ((v[3] | v[2] | v[1]) == 0)
@@ -584,6 +691,8 @@ inline void div(StackTop stack) noexcept
         // Power-of-2 fast path: shift instead of divide.
         if ((d & (d - 1)) == 0)
         {
+            if (d == 0) [[unlikely]]  // A division by 0 gives 0: the divisor 0 stays in its slot.
+                return;
             const auto shift = static_cast<unsigned>(__builtin_ctzll(d));
             v = stack[0] >> shift;
             return;
@@ -597,26 +706,24 @@ inline void div(StackTop stack) noexcept
 }
 #endif
 
+// In intx a division by 0 and a modulus of 0 give 0, as the EVM requires.
 inline void sdiv(StackTop stack) noexcept
 {
     auto& v = stack[1];
-    v = v != 0 ? intx::sdivrem(stack[0], v).quot : 0;
+    v = intx::sdivrem(stack[0], v).quot;
 }
 
 inline void mod(StackTop stack) noexcept
 {
     auto& v = stack[1];
-    if (v == 0) [[unlikely]]
-    {
-        v = 0;
-        return;
-    }
     // Fast path: power-of-2 modulus uses bitwise AND.
     if ((v[3] | v[2] | v[1]) == 0)
     {
         const auto d = v[0];
         if ((d & (d - 1)) == 0)
         {
+            if (d == 0) [[unlikely]]  // A modulus of 0 gives 0: the 0 stays in its slot.
+                return;
             v = stack[0];
             v[0] &= (d - 1);
             v[1] = 0;
@@ -636,7 +743,7 @@ inline void mod(StackTop stack) noexcept
 inline void smod(StackTop stack) noexcept
 {
     auto& v = stack[1];
-    v = v != 0 ? intx::sdivrem(stack[0], v).rem : 0;
+    v = intx::sdivrem(stack[0], v).rem;
 }
 
 #if ((defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || \
@@ -714,13 +821,11 @@ inline void addmod(StackTop stack) noexcept
         return;
 #endif
 
-    if (m == 0) [[unlikely]]
-    {
-        m = 0;
-        return;
-    }
-
 #if defined(SP1TURBO) || defined(SP1)
+    // The SP1 syscall takes the modulus 0 as 2^256.
+    if (m == 0) [[unlikely]]
+        return;
+
     auto [sum, carry] = intx::addc(x, y);
     x = m;
     m = sum;
@@ -748,13 +853,11 @@ inline void mulmod(StackTop stack) noexcept
     const auto& y = stack[1];
     auto& m = stack[2];
 
-    if (m == 0) [[unlikely]]
-    {
-        m = 0;
-        return;
-    }
-
 #if defined(SP1TURBO) || defined(SP1)
+    // The SP1 syscall takes the modulus 0 as 2^256.
+    if (m == 0) [[unlikely]]
+        return;
+
     // SP1 syscall expects &x and &(y || m).
     // Because the EVM stack grows downwards, we start with m, y, x.
     // So swap to get x, y, m.
@@ -1603,29 +1706,29 @@ template <size_t Len>
 #else
 inline void calldataload(StackTop stack, ExecutionState& state) noexcept
 {
-    auto& index = stack.top();
+    auto& index256 = stack.top();
+    const auto index = index256[0];
+    const auto high = index256[3] | index256[2] | index256[1];
+    const auto input_size = state.msg->input_size;
 
-    // An index at the end loads 0 here as well, so that below the input has a byte at begin and
-    // input_data is not null (an empty input may have none, which memcpy must not get).
-    if (state.msg->input_size <= index)
-        index = 0;
+    if (high != 0 || index >= input_size) [[unlikely]]
+    {
+        index256 = 0;
+    }
+    else if (input_size - index >= 32) [[likely]]
+    {
+        // The whole word is in the input.
+        index256 = intx::be::unsafe::load<uint256>(&state.msg->input_data[index]);
+    }
     else
     {
+        // The input ends inside the word: the rest of it is zeros.
+        // TODO: If we can cheaply add or guarantee padding after the input,
+        // the tail can be loaded as a full word and masked.
         const auto begin = static_cast<size_t>(index);
-        const auto end = std::min(begin + 32, state.msg->input_size);
-        const auto len = end - begin;
-
-        if (len == 32) [[likely]]
-        {
-            // Fast path: full 32-byte load, skip temporary buffer.
-            load_be_word(index, state.msg->input_data + begin);
-        }
-        else
-        {
-            uint8_t data[32] = {};
-            std::memcpy(data, state.msg->input_data + begin, len);
-            index = intx::be::load<uint256>(data);
-        }
+        uint8_t data[32] = {};
+        std::memcpy(data, &state.msg->input_data[begin], input_size - begin);
+        index256 = intx::be::load<uint256>(data);
     }
 }
 #endif
@@ -1644,11 +1747,11 @@ inline Result calldatacopy(StackTop stack, int64_t gas_left, ExecutionState& sta
     if (!check_memory(gas_left, state.memory, mem_index, size))
         return {EVMC_OUT_OF_GAS, gas_left};
 
-    auto dst = static_cast<size_t>(mem_index);
-    auto src = state.msg->input_size < input_index ? state.msg->input_size :
-                                                     static_cast<size_t>(input_index);
-    auto s = static_cast<size_t>(size);
-    auto copy_size = std::min(s, state.msg->input_size - src);
+    const auto dst = static_cast<size_t>(mem_index);
+    const auto src = state.msg->input_size < input_index ? state.msg->input_size :
+                                                           static_cast<size_t>(input_index);
+    const auto s = static_cast<size_t>(size);
+    const auto copy_size = std::min(s, state.msg->input_size - src);
 
     if (const auto cost = copy_cost(s); (gas_left -= cost) < 0)
         return {EVMC_OUT_OF_GAS, gas_left};
@@ -1677,7 +1780,7 @@ inline Result calldatacopy(StackTop stack, int64_t gas_left, ExecutionState& sta
 
 inline void codesize(StackTop stack, ExecutionState& state) noexcept
 {
-    stack.push(state.original_code.size());
+    stack.push(state.code.size());
 }
 
 inline Result codecopy(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
@@ -1691,7 +1794,7 @@ inline Result codecopy(StackTop stack, int64_t gas_left, ExecutionState& state) 
     if (!check_memory(gas_left, state.memory, mem_index, size))
         return {EVMC_OUT_OF_GAS, gas_left};
 
-    const auto code_size = state.original_code.size();
+    const auto code_size = state.code.size();
     const auto dst = static_cast<size_t>(mem_index);
     const auto src = code_size < input_index ? code_size : static_cast<size_t>(input_index);
     const auto s = static_cast<size_t>(size);
@@ -1703,13 +1806,13 @@ inline Result codecopy(StackTop stack, int64_t gas_left, ExecutionState& state) 
     // TODO: Add unit tests for each combination of conditions.
 #ifdef EVMONE_WORD_LAYOUT
     if (copy_size > 0)
-        wl::copy_b2w(&state.memory[dst], &state.original_code[src], copy_size);
+        wl::copy_b2w(&state.memory[dst], &state.code[src], copy_size);
 
     if (s - copy_size > 0)
         wl::zero(&state.memory[dst + copy_size], s - copy_size);
 #else
     if (copy_size > 0)
-        std::memcpy(&state.memory[dst], &state.original_code[src], copy_size);
+        std::memcpy(&state.memory[dst], &state.code[src], copy_size);
 
     if (s - copy_size > 0)
         std::memset(&state.memory[dst + copy_size], 0, s - copy_size);
@@ -1828,12 +1931,12 @@ inline Result returndatacopy(StackTop stack, int64_t gas_left, ExecutionState& s
     if (!check_memory(gas_left, state.memory, mem_index, size))
         return {EVMC_OUT_OF_GAS, gas_left};
 
-    auto dst = static_cast<size_t>(mem_index);
-    auto s = static_cast<size_t>(size);
+    const auto dst = static_cast<size_t>(mem_index);
+    const auto s = static_cast<size_t>(size);
 
     if (state.return_data.size() < input_index)
         return {EVMC_INVALID_MEMORY_ACCESS, gas_left};
-    auto src = static_cast<size_t>(input_index);
+    const auto src = static_cast<size_t>(input_index);
 
     if (src + s > state.return_data.size())
         return {EVMC_INVALID_MEMORY_ACCESS, gas_left};
@@ -1935,15 +2038,9 @@ inline Result mload(StackTop stack, int64_t gas_left, ExecutionState& state) noe
 {
     auto& index = stack.top();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
     size_t at = 0;
     if (!check_memory32(gas_left, state.memory, index, at))
         return {EVMC_OUT_OF_GAS, gas_left};
-#else
-    if (!check_memory(gas_left, state.memory, index, 32))
-        return {EVMC_OUT_OF_GAS, gas_left};
-    const auto at = static_cast<size_t>(index);
-#endif
 
 #ifdef EVMONE_WORD_LAYOUT
     wl::load_u256(index, &state.memory[at]);
@@ -1953,22 +2050,19 @@ inline Result mload(StackTop stack, int64_t gas_left, ExecutionState& state) noe
     return {EVMC_SUCCESS, gas_left};
 }
 
-inline Result mstore(StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
+/// Always inlined: with the one-word growth of check_memory_for_mstore() in it, GCC takes it out
+/// of the interpreter loop on rv64, and every MSTORE pays for the call.
+[[gnu::always_inline]] inline Result mstore(
+    StackTop stack, int64_t gas_left, ExecutionState& state) noexcept
 {
     const auto& index = stack.pop();
     const auto& value = stack.pop();
 
-#if (defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32) || defined(EVMONE_RV32_DISPATCH_TEST)
     // The fast path leaves a new word the store covers whole unzeroed: the store below writes
     // all 32 bytes.
     size_t at = 0;
     if (!check_memory_for_mstore(gas_left, state.memory, index, at))
         return {EVMC_OUT_OF_GAS, gas_left};
-#else
-    if (!check_memory(gas_left, state.memory, index, 32))
-        return {EVMC_OUT_OF_GAS, gas_left};
-    const auto at = static_cast<size_t>(index);
-#endif
 
 #ifdef EVMONE_WORD_LAYOUT
     wl::store_u256(&state.memory[at], value);
@@ -2012,7 +2106,7 @@ inline code_iterator jump_impl(ExecutionState& state, const uint256& dst) noexce
 {
     // Bound once: the map read may alias the state, which makes the compiler load the pointer
     // again for code().
-    const auto& analysis = *state.analysis.baseline;
+    const auto& analysis = *state.baseline_analysis;
 #if defined(AIRBENDER) && defined(__riscv) && __riscv_xlen == 32
     // On rv32im, use 32-bit word checks: dst must fit in word[0] (32-bit code offsets).
     const word32* const w = reinterpret_cast<const word32*>(&dst);
@@ -2047,7 +2141,7 @@ inline code_iterator jump_impl(ExecutionState& state, const uint256& dst) noexce
 #endif
 }
 
-/// JUMP instruction implementation using baseline::CodeAnalysis.
+/// JUMP instruction implementation.
 inline code_iterator jump(StackTop stack, ExecutionState& state, code_iterator /*pos*/) noexcept
 {
     return jump_impl(state, stack.pop());
@@ -2094,7 +2188,7 @@ inline code_iterator jumpi(StackTop stack, ExecutionState& state, code_iterator 
 
 inline code_iterator pc(StackTop stack, ExecutionState& state, code_iterator pos) noexcept
 {
-    stack.push(static_cast<uint64_t>(pos - state.analysis.baseline->code().data()));
+    stack.push(static_cast<uint64_t>(pos - state.code.data()));
     return pos + 1;
 }
 
@@ -2478,7 +2572,7 @@ inline Result log(StackTop stack, int64_t gas_left, ExecutionState& state) noexc
     const auto o = static_cast<size_t>(offset);
     const auto s = static_cast<size_t>(size);
 
-    const auto cost = int64_t(s) * 8;
+    const auto cost = static_cast<int64_t>(s) * 8;
     if ((gas_left -= cost) < 0)
         return {EVMC_OUT_OF_GAS, gas_left};
 
