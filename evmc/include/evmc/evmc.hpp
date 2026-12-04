@@ -7,6 +7,9 @@
 #include <evmc/evmc.h>
 #include <evmc/helpers.h>
 #include <evmc/hex.hpp>
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+#include <evmc/keyed_hash.hpp>
+#endif
 
 #include <functional>
 #include <initializer_list>
@@ -1048,6 +1051,13 @@ inline std::ostream& operator<<(std::ostream& os, evmc_revision rev)
     return os << evmc::to_string(rev);
 }
 
+// Throwing hash: libstdc++ caches codes.
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+#define Z6M_EVMC_HASH_NOEXCEPT false
+#else
+#define Z6M_EVMC_HASH_NOEXCEPT true
+#endif
+
 namespace std
 {
 /// Hash operator template specialization for evmc::address. Needed for unordered containers.
@@ -1055,9 +1065,11 @@ template <>
 struct hash<evmc::address>
 {
     /// Hash operator using FNV1a-based folding.
-    constexpr size_t operator()(const evmc::address& s) const noexcept
+    constexpr size_t operator()(const evmc::address& s) const noexcept(Z6M_EVMC_HASH_NOEXCEPT)
     {
-#if defined(AIRBENDER) || defined(ZISK)
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+        return evmc::keyed_hash::hash_address(s.bytes, evmc::keyed_hash::g_key);
+#elif defined(AIRBENDER) || defined(ZISK)
         // Use the last uint32_t word directly: keccak-derived addresses have full entropy in any
         // 32-bit slice, and small ones (precompiles, system contracts) differ in their low bytes.
         // Saves 4 loads + 5 multiplies.
@@ -1086,9 +1098,11 @@ template <>
 struct hash<evmc::bytes32>
 {
     /// Hash operator using FNV1a-based folding.
-    constexpr size_t operator()(const evmc::bytes32& s) const noexcept
+    constexpr size_t operator()(const evmc::bytes32& s) const noexcept(Z6M_EVMC_HASH_NOEXCEPT)
     {
-#if defined(ZISK)
+#if defined(ZISK) && defined(Z6M_KEYED_HASH)
+        return evmc::keyed_hash::hash_bytes32(s.bytes, evmc::keyed_hash::g_key);
+#elif defined(ZISK)
         // One 8-byte load; buckets need only spread.
         typedef uint64_t __attribute__((may_alias)) W;
         return *reinterpret_cast<const W*>(&s.bytes[24]);
@@ -1118,3 +1132,4 @@ struct hash<evmc::bytes32>
     }
 };
 }  // namespace std
+#undef Z6M_EVMC_HASH_NOEXCEPT
