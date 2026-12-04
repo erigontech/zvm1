@@ -66,7 +66,6 @@ helpers = r"""
 void zisk_abort(void) __attribute__((noreturn));
 
 typedef struct { const limb_t *a, *b, *c, *m; limb_t *d; } zisk_arith384_t;
-typedef struct { limb_t *f1; const limb_t *f2; } zisk_fp2_t;
 
 static const limb_t zisk_P[6] = {
     0xb9feffffffffaaabULL, 0x1eabfffeb153ffffULL, 0x6730d2a0f6b0f624ULL,
@@ -109,8 +108,8 @@ void zisk_arith384(limb_t *d, const limb_t *a, const limb_t *b, const limb_t *c)
 static inline __attribute__((always_inline))                                \
 void name(limb_t *f1, const limb_t *f2)                                     \
 {                                                                           \
-    const zisk_fp2_t prm = { f1, f2 };                                      \
-    __asm__ volatile("csrs " #csr ", %0" : : "r"(&prm) : "memory");         \
+    __asm__ volatile("csrs " #csr ", %0\n\tadd x0, %1, x0"                  \
+                     : : "r"(f1), "r"(f2) : "memory");                      \
 }
 ZISK_FP2_OP(zisk_fp2_add, 0x80E)
 ZISK_FP2_OP(zisk_fp2_sub, 0x80F)

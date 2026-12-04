@@ -546,24 +546,11 @@ constexpr sp1_AffinePoint sp1_G = {
 #endif
 
 /// Add non-zero p to non-zero r with first-limb fast reject on x-coordinate.
-/// cached: hot add writes only p2.
-[[gnu::always_inline]] inline bool sp1_secp256k1_add_nz(sp1_AffinePoint r, const sp1_AffinePoint p
-#if defined(ZISK)
-    , zisk::InOutParams* cached = nullptr
-#endif
-    ) noexcept
+[[gnu::always_inline]] inline bool sp1_secp256k1_add_nz(sp1_AffinePoint r, const sp1_AffinePoint p) noexcept
 {
     // Quick reject on first limb of x-coordinate (~1/2^64 false positive).
     if (r[0] != p[0]) [[likely]]
     {
-#if defined(ZISK)
-        if (cached != nullptr) [[likely]]
-        {
-            cached->p2 = p;
-            zisk::secp256k1_add(*cached);
-            return true;
-        }
-#endif
         syscall_secp256k1_add(r, p);
         return true;
     }
@@ -934,7 +921,6 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
 
     bool nz = true;
 #if defined(ZISK)
-    zisk::InOutParams ap{r, nullptr};
     auto step = [&]() noexcept {
         const auto idx = static_cast<unsigned>(dw >> 60);
         dw <<= 4;
@@ -942,7 +928,7 @@ void sp1_msm_glv(sp1_AffinePoint r, const uint256& u, const uint256& v, const sp
         {
             syscall_secp256k1_double(r);
             if (idx != 0)
-                nz = sp1_secp256k1_add_nz(r, t[idx], &ap);
+                nz = sp1_secp256k1_add_nz(r, t[idx]);
         }
         else
         {
