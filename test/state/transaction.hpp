@@ -53,6 +53,12 @@ struct Transaction
         /// The typed set code transaction (with authorization list).
         /// Introduced by EIP-7702 https://eips.ethereum.org/EIPS/eip-7702.
         set_code = 4,
+
+#ifdef Z6M_EEZ
+        /// The Rollup0 native transaction: unsigned, no nonce, zero gas price, value minted
+        /// to the sender before the call and removed again if the call fails.
+        eez_system = 0x45,
+#endif
     };
 
     /// Returns amount of blob gas used by this transaction

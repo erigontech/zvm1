@@ -834,19 +834,39 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
 
     auto& sender_acc = state.get_or_insert(tx.sender);
     assert(sender_acc.nonce < MAX_NONCE);  // Required for valid tx.
+#ifdef Z6M_EEZ
+    const bool native = tx.type == Transaction::Type::eez_system;
+    if (!native)
+        ++sender_acc.nonce;  // Bump sender nonce.
+#else
     ++sender_acc.nonce;                    // Bump sender nonce.
+#endif
 
     const auto base_fee = (rev >= EVMC_LONDON) ? block.base_fee : 0;
+#ifdef Z6M_EEZ
+    assert(native || tx.max_gas_price >= base_fee);                   // Required for valid tx.
+    assert(native || tx.max_gas_price >= tx.max_priority_gas_price);  // Required for valid tx.
+#else
     assert(tx.max_gas_price >= base_fee);                   // Required for valid tx.
     assert(tx.max_gas_price >= tx.max_priority_gas_price);  // Required for valid tx.
+#endif
     const auto priority_gas_price =
         std::min(tx.max_priority_gas_price, tx.max_gas_price - base_fee);
+#ifdef Z6M_EEZ
+    const auto effective_gas_price = native ? intx::uint256{0} : base_fee + priority_gas_price;
+#else
     const auto effective_gas_price = base_fee + priority_gas_price;
+#endif
 
     assert(effective_gas_price <= tx.max_gas_price);  // Required for valid tx.
     const auto tx_max_cost = tx.gas_limit * effective_gas_price;
 
     sender_acc.balance -= tx_max_cost;  // Modify sender balance after all checks.
+
+#ifdef Z6M_EEZ
+    if (native)
+        sender_acc.balance += tx.value;  // The mint; the caller checked it cannot overflow.
+#endif
 
     if (tx.type == Transaction::Type::blob)
     {
@@ -878,6 +898,11 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
         host.access_account(block.coinbase);
 
     const auto result = process_top_level(state, host, rev, tx, message);
+#ifdef Z6M_EEZ
+    // The failed call rolled back its own transfer; the mint precedes its checkpoint.
+    if (native && result.status_code != EVMC_SUCCESS)
+        sender_acc.balance -= tx.value;
+#endif
 
     const auto gas_used_b4_refund = tx.gas_limit - result.gas_left - result.state_gas.left;
     assert(gas_used_b4_refund >= 0);  // The VM never returns more gas than it was given.
@@ -911,7 +936,11 @@ TransactionReceipt transition(const StateView& state_view, const BlockInfo& bloc
 
     sender_acc.balance += tx_max_cost - gas_used * effective_gas_price;
     state.touch(block.coinbase).balance += gas_used * priority_gas_price;
+#ifdef Z6M_EEZ
+    if (block.fee_collectors.has_value() && !native) [[unlikely]]
+#else
     if (block.fee_collectors.has_value()) [[unlikely]]
+#endif
         credit_fee_collectors(state, block, tx, gas_used, base_fee);
 
     // Cumulative gas used is unknown in this scope.

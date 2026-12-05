@@ -467,7 +467,12 @@ evmc_tx_context Host::get_tx_context() const noexcept
     assert(m_tx.max_gas_price >= m_block.base_fee || m_tx.max_gas_price == 0);
     const auto priority_gas_price =
         std::min(m_tx.max_priority_gas_price, m_tx.max_gas_price - m_block.base_fee);
+#ifdef Z6M_EEZ
+    const auto effective_gas_price =
+        m_tx.type == Transaction::Type::eez_system ? intx::uint256{0} : m_block.base_fee + priority_gas_price;
+#else
     const auto effective_gas_price = m_block.base_fee + priority_gas_price;
+#endif
 
     m_tx_context = evmc_tx_context{
         .tx_gas_price = intx::be::store<uint256be>(effective_gas_price),  // By EIP-1559.
