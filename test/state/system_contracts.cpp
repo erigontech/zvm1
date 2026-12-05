@@ -105,13 +105,23 @@ evmc::Result execute_system_call(State& state, const BlockInfo& block,
 }  // namespace
 
 StateDiff system_call_block_start(const StateView& state_view, const BlockInfo& block,
-    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm)
+    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm
+#ifdef Z6M_EEZ
+    ,
+    bool skip_beacon_roots
+#endif
+)
 {
     State state{state_view};
     for (const auto& [since, addr, get_input] : STORAGE_SYSTEM_CONTRACTS)
     {
         if (rev < since)
             break;  // Because entries are ordered, there are no other contracts for this revision.
+
+#ifdef Z6M_EEZ
+        if (skip_beacon_roots && addr == BEACON_ROOTS_ADDRESS)
+            continue;
+#endif
 
         // Skip the call if the target account doesn't exist. This is by EIP-4788 spec.
         // > if no code exists at [address], the call must fail silently.

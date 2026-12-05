@@ -48,7 +48,12 @@ class State;
 /// Executes code of pre-defined accounts via pseudo-transaction from the system sender (0xff...fe).
 /// The sender's nonce is not increased.
 [[nodiscard]] StateDiff system_call_block_start(const StateView& state_view, const BlockInfo& block,
-    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm);
+    const BlockHashes& block_hashes, evmc_revision rev, evmc::VM& vm
+#ifdef Z6M_EEZ
+    ,
+    bool skip_beacon_roots = false
+#endif
+);
 
 struct RequestsResult
 {
