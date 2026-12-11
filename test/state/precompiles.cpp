@@ -38,6 +38,11 @@
 #include "precompiles_gmp.hpp"
 #endif
 
+#ifdef ZILK_BN254_MCL
+#include <evmone_precompiles/pairing/bn254/utils.hpp>
+#include <zilk_core/core/crypto/bn254_mcl.hpp>
+#endif
+
 namespace evmone::state
 {
 using evmc::bytes;
@@ -584,11 +589,18 @@ void sp1_bn_mul(sp1_AffinePoint r, const sp1_AffinePoint p, uint256 c) noexcept
 #endif
 
 
-ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* output,
-    [[maybe_unused]] size_t output_size) noexcept
+namespace
 {
-    // assert(output_size >= 64);
+#ifdef ZILK_BN254_MCL
+constexpr bool BN254_MCL = true;
+#else
+constexpr bool BN254_MCL = false;
+#endif
 
+/// The EVM-level parsing and validation is evmone's for both backends; `mcl` picks the arithmetic.
+ExecutionResult ecadd_run(
+    const uint8_t* input, size_t input_size, uint8_t* output, [[maybe_unused]] bool mcl) noexcept
+{
     uint8_t input_buffer[128]{};
     if (input_size != 0)
         std::memcpy(input_buffer, input, std::min(input_size, std::size(input_buffer)));
@@ -615,6 +627,13 @@ ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* 
         return {EVMC_SUCCESS, 64};
     }
 #else
+#ifdef ZILK_BN254_MCL
+    if (mcl)
+    {
+        silkworm::bn254_mcl::add(output, input_buffer);
+        return {EVMC_SUCCESS, 64};
+    }
+#endif
     const auto res = crypto::ecc::add_affine(*p, *q);
     const std::span<uint8_t, 64> output_span{output, 64};
     res.to_bytes(output_span);
@@ -622,11 +641,9 @@ ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* 
 #endif
 }
 
-ExecutionResult ecmul_execute(const uint8_t* input, size_t input_size, uint8_t* output,
-    [[maybe_unused]] size_t output_size) noexcept
+ExecutionResult ecmul_run(
+    const uint8_t* input, size_t input_size, uint8_t* output, [[maybe_unused]] bool mcl) noexcept
 {
-    // assert(output_size >= 64);
-
     uint8_t input_buffer[96]{};
     if (input_size != 0)
         std::memcpy(input_buffer, input, std::min(input_size, std::size(input_buffer)));
@@ -651,6 +668,13 @@ ExecutionResult ecmul_execute(const uint8_t* input, size_t input_size, uint8_t* 
         return {EVMC_SUCCESS, 64};
     }
 #else
+#ifdef ZILK_BN254_MCL
+    if (mcl)
+    {
+        silkworm::bn254_mcl::mul(output, input_buffer);
+        return {EVMC_SUCCESS, 64};
+    }
+#endif
     const auto res = crypto::bn254::mul(*p, c);
     const std::span<uint8_t, 64> output_span{output, 64};
     res.to_bytes(output_span);
@@ -658,12 +682,11 @@ ExecutionResult ecmul_execute(const uint8_t* input, size_t input_size, uint8_t* 
 #endif
 }
 
-ExecutionResult ecpairing_execute(const uint8_t* input, size_t input_size, uint8_t* output,
-    [[maybe_unused]] size_t output_size) noexcept
+ExecutionResult ecpairing_run(
+    const uint8_t* input, size_t input_size, uint8_t* output, [[maybe_unused]] bool mcl) noexcept
 {
     static constexpr auto OUTPUT_SIZE = 32;
     static constexpr size_t PAIR_SIZE = 192;
-    assert(output_size >= OUTPUT_SIZE);
 
     if (input_size % PAIR_SIZE != 0)
         return {EVMC_PRECOMPILE_FAILURE, 0};
@@ -689,6 +712,22 @@ ExecutionResult ecpairing_execute(const uint8_t* input, size_t input_size, uint8
         pairs.emplace_back(*p, q);
     }
 
+#ifdef ZILK_BN254_MCL
+    if (mcl)
+    {
+        // The checks of crypto::bn254::pairing_check, then mcl's pairing.
+        namespace bn = crypto::bn254;
+        for (const auto& [p, q] : pairs)
+        {
+            if (!bn::validate(p) ||
+                (q != 0 && (!bn::is_on_twisted_curve(q) || !bn::g2_subgroup_check(q))))
+                return {EVMC_PRECOMPILE_FAILURE, 0};
+        }
+        std::fill_n(output, OUTPUT_SIZE, 0);
+        output[OUTPUT_SIZE - 1] = silkworm::bn254_mcl::pairing_check(input, pairs.size()) ? 1 : 0;
+        return {EVMC_SUCCESS, OUTPUT_SIZE};
+    }
+#endif
     const auto res = crypto::bn254::pairing_check(pairs);
     if (!res.has_value())
         return {EVMC_PRECOMPILE_FAILURE, 0};
@@ -696,6 +735,45 @@ ExecutionResult ecpairing_execute(const uint8_t* input, size_t input_size, uint8
     std::fill_n(output, OUTPUT_SIZE, 0);
     output[OUTPUT_SIZE - 1] = *res ? 1 : 0;
     return {EVMC_SUCCESS, OUTPUT_SIZE};
+}
+}  // namespace
+
+ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* output,
+    [[maybe_unused]] size_t output_size) noexcept
+{
+    return ecadd_run(input, input_size, output, BN254_MCL);
+}
+
+ExecutionResult ecadd_execute_evmone(const uint8_t* input, size_t input_size, uint8_t* output,
+    [[maybe_unused]] size_t output_size) noexcept
+{
+    return ecadd_run(input, input_size, output, false);
+}
+
+ExecutionResult ecmul_execute(const uint8_t* input, size_t input_size, uint8_t* output,
+    [[maybe_unused]] size_t output_size) noexcept
+{
+    return ecmul_run(input, input_size, output, BN254_MCL);
+}
+
+ExecutionResult ecmul_execute_evmone(const uint8_t* input, size_t input_size, uint8_t* output,
+    [[maybe_unused]] size_t output_size) noexcept
+{
+    return ecmul_run(input, input_size, output, false);
+}
+
+ExecutionResult ecpairing_execute(
+    const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) noexcept
+{
+    assert(output_size >= 32);
+    return ecpairing_run(input, input_size, output, BN254_MCL);
+}
+
+ExecutionResult ecpairing_execute_evmone(
+    const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) noexcept
+{
+    assert(output_size >= 32);
+    return ecpairing_run(input, input_size, output, false);
 }
 
 ExecutionResult identity_execute(const uint8_t* input, size_t input_size, uint8_t* output,
