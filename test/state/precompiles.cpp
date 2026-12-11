@@ -39,7 +39,6 @@
 #endif
 
 #ifdef ZILK_BN254_MCL
-#include <evmone_precompiles/pairing/bn254/utils.hpp>
 #include <zilk_core/core/crypto/bn254_mcl.hpp>
 #endif
 
@@ -686,6 +685,19 @@ ExecutionResult ecpairing_run(
     if (input_size % PAIR_SIZE != 0)
         return {EVMC_PRECOMPILE_FAILURE, 0};
 
+#ifdef ZILK_BN254_MCL
+    if (mcl)
+    {
+        // Decoding, the checks of crypto::bn254::pairing_check and the pairing, all on mcl.
+        const auto res = silkworm::bn254_mcl::pairing_check(input, input_size / PAIR_SIZE);
+        if (!res.has_value())
+            return {EVMC_PRECOMPILE_FAILURE, 0};
+        std::fill_n(output, OUTPUT_SIZE, 0);
+        output[OUTPUT_SIZE - 1] = *res ? 1 : 0;
+        return {EVMC_SUCCESS, OUTPUT_SIZE};
+    }
+#endif
+
     std::vector<std::pair<crypto::bn254::AffinePoint, crypto::bn254::ExtPoint>> pairs;
     pairs.reserve(input_size / PAIR_SIZE);  // TODO: may throw std::bad_alloc.
     for (auto input_ptr = input; input_ptr != input + input_size; input_ptr += PAIR_SIZE)
@@ -707,22 +719,6 @@ ExecutionResult ecpairing_run(
         pairs.emplace_back(*p, q);
     }
 
-#ifdef ZILK_BN254_MCL
-    if (mcl)
-    {
-        // The checks of crypto::bn254::pairing_check, then mcl's pairing.
-        namespace bn = crypto::bn254;
-        for (const auto& [p, q] : pairs)
-        {
-            if (!bn::validate(p) ||
-                (q != 0 && (!bn::is_on_twisted_curve(q) || !bn::g2_subgroup_check(q))))
-                return {EVMC_PRECOMPILE_FAILURE, 0};
-        }
-        std::fill_n(output, OUTPUT_SIZE, 0);
-        output[OUTPUT_SIZE - 1] = silkworm::bn254_mcl::pairing_check(input, pairs.size()) ? 1 : 0;
-        return {EVMC_SUCCESS, OUTPUT_SIZE};
-    }
-#endif
     const auto res = crypto::bn254::pairing_check(pairs);
     if (!res.has_value())
         return {EVMC_PRECOMPILE_FAILURE, 0};
