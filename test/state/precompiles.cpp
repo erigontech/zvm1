@@ -43,6 +43,10 @@
 #include <zilk_core/core/crypto/bn254_mcl.hpp>
 #endif
 
+#ifdef ZILK_BLAKE2F_FAST
+#include <zilk_core/core/crypto/blake2f_simd.hpp>
+#endif
+
 namespace evmone::state
 {
 using evmc::bytes;
@@ -794,7 +798,12 @@ ExecutionResult blake2bf_execute(const uint8_t* input, [[maybe_unused]] size_t i
     if (f != 0 && f != 1) [[unlikely]]
         return {EVMC_PRECOMPILE_FAILURE, 0};
 
-    crypto::blake2b_compress(rounds, h, m, t, f != 0);
+#ifdef ZILK_BLAKE2F_FAST
+    if (const auto fast = silkworm::blake2f_simd::kernel()) [[likely]]
+        fast(rounds, h, m, t, f != 0);
+    else
+#endif
+        crypto::blake2b_compress(rounds, h, m, t, f != 0);
     std::memcpy(output, h, sizeof(h));
     return {EVMC_SUCCESS, sizeof(h)};
 }
