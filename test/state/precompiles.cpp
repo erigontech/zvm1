@@ -589,18 +589,11 @@ void sp1_bn_mul(sp1_AffinePoint r, const sp1_AffinePoint p, uint256 c) noexcept
 #endif
 
 
-namespace
+ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* output,
+    [[maybe_unused]] size_t output_size) noexcept
 {
-#ifdef ZILK_BN254_MCL
-constexpr bool BN254_MCL = true;
-#else
-constexpr bool BN254_MCL = false;
-#endif
+    // assert(output_size >= 64);
 
-/// The EVM-level parsing and validation is evmone's for both backends; `mcl` picks the arithmetic.
-ExecutionResult ecadd_run(
-    const uint8_t* input, size_t input_size, uint8_t* output, [[maybe_unused]] bool mcl) noexcept
-{
     uint8_t input_buffer[128]{};
     if (input_size != 0)
         std::memcpy(input_buffer, input, std::min(input_size, std::size(input_buffer)));
@@ -627,13 +620,6 @@ ExecutionResult ecadd_run(
         return {EVMC_SUCCESS, 64};
     }
 #else
-#ifdef ZILK_BN254_MCL
-    if (mcl)
-    {
-        silkworm::bn254_mcl::add(output, input_buffer);
-        return {EVMC_SUCCESS, 64};
-    }
-#endif
     const auto res = crypto::ecc::add_affine(*p, *q);
     const std::span<uint8_t, 64> output_span{output, 64};
     res.to_bytes(output_span);
@@ -641,6 +627,15 @@ ExecutionResult ecadd_run(
 #endif
 }
 
+namespace
+{
+#ifdef ZILK_BN254_MCL
+constexpr bool BN254_MCL = true;
+#else
+constexpr bool BN254_MCL = false;
+#endif
+
+/// The EVM-level parsing and validation is evmone's for both backends; `mcl` picks the arithmetic.
 ExecutionResult ecmul_run(
     const uint8_t* input, size_t input_size, uint8_t* output, [[maybe_unused]] bool mcl) noexcept
 {
@@ -737,18 +732,6 @@ ExecutionResult ecpairing_run(
     return {EVMC_SUCCESS, OUTPUT_SIZE};
 }
 }  // namespace
-
-ExecutionResult ecadd_execute(const uint8_t* input, size_t input_size, uint8_t* output,
-    [[maybe_unused]] size_t output_size) noexcept
-{
-    return ecadd_run(input, input_size, output, BN254_MCL);
-}
-
-ExecutionResult ecadd_execute_evmone(const uint8_t* input, size_t input_size, uint8_t* output,
-    [[maybe_unused]] size_t output_size) noexcept
-{
-    return ecadd_run(input, input_size, output, false);
-}
 
 ExecutionResult ecmul_execute(const uint8_t* input, size_t input_size, uint8_t* output,
     [[maybe_unused]] size_t output_size) noexcept
