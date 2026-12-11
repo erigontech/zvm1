@@ -518,6 +518,11 @@ ExecutionResult expmod_execute(
     const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) noexcept
 {
 #ifdef EVMONE_PRECOMPILES_GMP
+#ifdef ZILK_MODEXP_GMP
+    // Up to 32-byte moduli evmone's code is as fast as GMP (zilkworm crypto_bench, 285K + Zen 4).
+    if (output_size <= 32)
+        return expmod_execute_evmone(input, input_size, output, output_size);
+#endif
     return expmod_execute_gmp(input, input_size, output, output_size);
 #else
     return expmod_execute_evmone(input, input_size, output, output_size);
